@@ -1,0 +1,37 @@
+# research-auto の設定の例（Orca の Bot を使う）。
+# ~/.research-automation/config.toml に置くか、--config で指定する。
+# 書かなかった項目は既定値になる。
+
+# worktree_root = "~/research-worktrees"   # <ここ>/<リポジトリ名>/<セッション名> に Worktree を作る（既定は .env の RA_WORKTREE_ROOT）
+remote = "origin"
+base_branch = "main"            # 研究ブランチは <remote>/<base_branch> の最新から作る
+
+poll_interval_s = 30            # 完了を何秒ずつ待つか（この間隔で Stop の指示も確かめる）
+stop_grace_s = 300              # 停止の指示を送ってから、止まったことを確かめるまで待つ時間
+manager_timeout_s = 1800        # Manager の 1 ターンの上限
+task_timeout_s = 10800          # Worker の 1 タスクの上限（人の操作待ちの時間は数えない）
+max_consecutive_failures = 3    # 続けてこの回数失敗したら異常停止
+max_file_size_mb = 50           # これを超えるファイルはコミットしない
+history_cycles = 10             # Manager に渡す経過の件数
+status_file = "RESEARCH_STATUS.md"          # 研究の状況のファイル（Manager が毎サイクル書き換える。"" なら使わない）
+status_max_chars = 40000                    # Manager への指示に入れる、研究の状況のファイルの長さの上限（字）
+frozen_files = ["RESEARCH_SUMMARY.md"]      # 確定版のファイル（書き換えられたら、コミットの前に元に戻す）
+caffeinate = true               # macOS で、ループの間スリープを防ぐ
+agent_retries = 3               # AI の状態を取得できないとき何回まで試すか
+agent_retry_backoff_s = 10
+# setup_command = "/path/to/setup.sh"   # Worktree を作った直後にその中で実行する準備（git に入っていないデータの複製など）
+# setup_timeout_s = 3600
+
+[manager]
+backend = "orca"
+bot = "Research Manager"        # Bot の名前（Home のチャットに送る）
+# session = "orca_session_id:..." # Bot の代わりにチャットを直接指定する場合
+# orca_bin = "orca"
+
+[worker]
+backend = "orca"
+bot = "Research Worker"
+# Bot の代わりに、研究用 Worktree でエージェントを起動して Worker にする場合（bot は消す）
+# launch = "codex"              # orca agent installed の id
+# model = "..."                 # 任意
+# effort = "high"               # 任意（model が要る）

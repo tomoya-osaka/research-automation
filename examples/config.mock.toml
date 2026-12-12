@@ -1,0 +1,14 @@
+# Mock の Manager / Worker で制御プログラムだけを動かす設定（AI は使わない）。
+# research-auto start --repo <repo> --name demo --objective examples/objective.md --config examples/config.mock.toml
+
+poll_interval_s = 1
+stop_grace_s = 10
+caffeinate = false
+
+[manager]
+backend = "mock"
+suggest_stop = true             # 毎回「研究を終えてよい」と言う（Controller は無視して続ける）
+
+[worker]
+backend = "mock"
+duration_s = 5                  # 1 タスクにかかる秒数

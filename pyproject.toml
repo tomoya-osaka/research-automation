@@ -1,0 +1,17 @@
+[project]
+name = "research-automation"
+version = "0.1.0"
+description = "Manager と Worker の AI エージェントに研究を回させる制御プログラム"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+research-auto = "research_automation.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/research_automation"]

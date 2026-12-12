@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+
+# 利用者ごとの値（公開しない）。雛形は .env.example
+.env
+# ResearchBot の render.py の出力を手元に置くとき
+bots/research-bot/out/

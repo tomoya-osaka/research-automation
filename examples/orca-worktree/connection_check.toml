@@ -1,0 +1,33 @@
+# 接続確認用の設定（研究はしない）。Manager は Mock で決まった指示を出し、Worker は研究用 Worktree で起動するエージェント。
+# 1 つ目のタスクでファイルを書かせ、2 つ目の長いコマンドの途中で Stop して、止まることを確かめる。
+#   research-auto start --repo <研究対象のリポジトリ> --name connection-check \
+#     --objective examples/orca-worktree/connection_check_objective.md --config examples/orca-worktree/connection_check.toml
+#   （サイクル 2 が始まったら）research-auto stop connection-check --wait
+# Worker が Codex のとき、書き込み・完了検知・停止（sleep 600 を約 45 秒で止めた）を確かめた。
+# Manager も本物（Worktree で起動する Claude など）で確かめるときは、[manager] を config.toml と同じにし、
+# 研究目的に「接続確認なので、5 分以内に終わる小さなタスクだけを出す」と書く。
+# Worker のエージェントと準備のコマンドは .env の値を使う。
+
+remote = "origin"
+base_branch = "main"
+poll_interval_s = 5
+stop_grace_s = 180
+manager_timeout_s = 60
+task_timeout_s = 1200
+max_consecutive_failures = 2
+caffeinate = true
+setup_command = "${RA_SETUP_COMMAND}"
+setup_timeout_s = 1800
+
+[manager]
+backend = "mock"
+tasks = [
+  { title = "接続確認 1: ファイルを書く", instructions = "Worktree の research-auto-check/hello.md を作り、今の日時と、`git branch --show-current` の出力と、`pwd` の出力を書いてください。ほかのファイルは変えないでください。", success_criteria = "research-auto-check/hello.md ができていること" },
+  { title = "接続確認 2: 長いコマンドの途中で止める", instructions = "シェルで `sleep 600` を実行し、終わったら research-auto-check/long.md に「終わりました」と書いてください。途中で停止の指示が来たら、すぐにやめてください。", success_criteria = "research-auto-check/long.md ができていること" },
+]
+
+[worker]
+backend = "orca"
+launch = "${RA_WORKER_LAUNCH}"
+model = "${RA_WORKER_MODEL}"
+effort = "${RA_WORKER_EFFORT}"

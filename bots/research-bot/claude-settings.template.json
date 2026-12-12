@@ -1,0 +1,45 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(research-auto status)",
+      "Bash(research-auto status *)",
+      "Bash(research-auto start *)",
+      "Bash(research-auto stop *)",
+      "Bash(research-auto resume *)",
+      "Bash(research-auto direct *)",
+      "Bash(research-auto digest *)",
+      "Bash(research-auto digest)",
+      "Bash(df -h*)",
+      "Bash(du -sh *)",
+      "Read(${RA_WORKTREE_ROOT}/**)",
+      "Read(${RA_HOME}/**)",
+      "Write(${RA_HOME}/objectives/**)",
+      "Edit(${RA_HOME}/objectives/**)"
+    ],
+    "deny": [
+      "Bash(*research-auto finalize*)",
+      "Bash(*research-auto * --foreground*)",
+      "Bash(*research-auto stop * --wait*)",
+      "Bash(*research_automation*)",
+      "Bash(git *)",
+      "Bash(*/git *)",
+      "Bash(rm *)",
+      "Bash(*/rm *)",
+      "Bash(orca agent send *)",
+      "Bash(orca agent launch *)",
+      "Bash(orca orchestration *)",
+      "Bash(pip *)",
+      "Bash(uv *)",
+      "Write(${RA_WORKTREE_ROOT}/**)",
+      "Edit(${RA_WORKTREE_ROOT}/**)",
+      "Write(${RA_TARGET_REPO}/**)",
+      "Edit(${RA_TARGET_REPO}/**)",
+      "Read(${RA_TARGET_REPO}/**/.env)",
+      "Read(${RA_WORKTREE_ROOT}/**/.env)"
+    ],
+    "additionalDirectories": [
+      "${RA_WORKTREE_ROOT_ABS}",
+      "${RA_HOME_ABS}"
+    ]
+  }
+}

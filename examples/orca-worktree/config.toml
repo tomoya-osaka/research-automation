@@ -1,0 +1,46 @@
+# Manager も Worker も Bot にせず、研究用 Worktree で Orca のチャットとして起動する設定。
+# モデルや準備のコマンドなど、利用者ごとの値は .env に書く（.env.example を参照）。
+#   research-auto start --repo <研究対象のリポジトリ> --name <名前> --objective objective.md \
+#     --config <このリポジトリ>/examples/orca-worktree/config.toml
+#
+# Resume のときは、前のチャットが残っていれば使い続ける。
+# Worktree を作った直後に setup.sh で、git に入っていないデータを APFS のクローンで複製し、仮想環境を用意する。
+# Worktree を作る場所（worktree_root）の既定値は .env の RA_WORKTREE_ROOT。
+
+remote = "origin"
+base_branch = "main"
+
+poll_interval_s = 30
+stop_grace_s = 300
+manager_timeout_s = 1800
+task_timeout_s = 10800          # 1 タスク 3 時間まで（人の操作待ちの時間は数えない）
+max_consecutive_failures = 3
+max_file_size_mb = 50
+caffeinate = true
+launcher = "auto"               # macOS では launchd で起動する（Orca の Bot が片付けられても止まらない）
+
+# AI の利用上限で止まったとき。戻る時刻から 15 分たっても Orca が自動で続けなければ続きを指示し、
+# 12 時間待っても再開しなければ異常停止する（待つ時間は task_timeout_s に数えない）。
+# 戻る時刻が記録から分からないとき（Claude で起こりうる）は、1 時間ごとに続きを指示する
+usage_limit_grace_s = 900
+usage_limit_max_wait_s = 43200
+usage_limit_retry_s = 3600
+
+# 空き容量（GB）。40GB を下回ると Manager と Worker に片付けを促し、20GB を下回るとタスクを止めて研究を止める
+min_free_gb = 20
+warn_free_gb = 40
+
+setup_command = "${RA_SETUP_COMMAND}"
+setup_timeout_s = 3600
+
+[manager]
+backend = "orca"
+launch = "${RA_MANAGER_LAUNCH}"
+model = "${RA_MANAGER_MODEL}"       # 空なら Orca の既定（Orca の Claude の既定は Sonnet）
+effort = "${RA_MANAGER_EFFORT}"
+
+[worker]
+backend = "orca"
+launch = "${RA_WORKER_LAUNCH}"
+model = "${RA_WORKER_MODEL}"
+effort = "${RA_WORKER_EFFORT}"
