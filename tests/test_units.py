@@ -10,7 +10,7 @@ from unittest import mock
 
 import helpers  # noqa: F401  （src を import できるようにする）
 
-from research_automation.config import Settings
+from research_automation.config import Settings, upgrade_stored
 from research_automation.lock import LockHeld, SessionLock, lock_is_held
 from research_automation.prompts import DecisionError, format_directions, format_history, header, parse_decision, parse_header, render
 from research_automation.state import SessionState, SessionStore, validate_name
@@ -84,19 +84,57 @@ class DiskSpaceUnitTest(unittest.TestCase):
     def test_status_and_frozen_file_settings(self):
         base = {"manager": {"backend": "mock"}, "worker": {"backend": "mock"}}
         s = Settings.from_dict(base)
-        self.assertEqual((s.status_file, s.frozen_files), ("RESEARCH_STATUS.md", ["RESEARCH_SUMMARY.md"]))
-        Settings.from_dict({**base, "status_file": "", "frozen_files": []})
-        Settings.from_dict({**base, "status_file": "docs/STATUS.md", "frozen_files": ["docs/A.md", "B.md"]})
+        self.assertEqual(
+            (s.status_file, s.conclusions_file, s.frozen_files),
+            ("research-log/{name}/STATUS.md", "research-log/{name}/CONCLUSIONS.md", ["RESEARCH_SUMMARY.md", "research-log/*/CONCLUSIONS.md"]),
+        )
+        # {name} はセッション名に置き換える
+        self.assertEqual((s.status_path("t1"), s.conclusions_path("t1")), ("research-log/t1/STATUS.md", "research-log/t1/CONCLUSIONS.md"))
+        # {name} のない決まったパス（前の版の設定）も、そのまま使える
+        fixed = Settings.from_dict({**base, "status_file": "RESEARCH_STATUS.md", "frozen_files": ["RESEARCH_SUMMARY.md"]})
+        self.assertEqual(fixed.status_path("t1"), "RESEARCH_STATUS.md")
+        empty = Settings.from_dict({**base, "status_file": "", "conclusions_file": "", "frozen_files": []})
+        self.assertEqual((empty.status_path("t1"), empty.conclusions_path("t1")), ("", ""))
+        Settings.from_dict({**base, "status_file": "docs/STATUS.md", "frozen_files": ["docs/A.md", "B.md", "notes/*.md"]})
+        Settings.from_dict({**base, "status_file": "research-log/{name}/notes/STATUS.md", "conclusions_file": "docs/{name}-CONCLUSIONS.md"})
+        Settings.from_dict({**base, "frozen_files": ["RESEARCH_STATUS.md"]})  # 研究ごとに分ける前の状況のファイルは、確定版にしてよい
         for bad in (
             {"status_file": "/abs/STATUS.md"},
             {"status_file": "../STATUS.md"},
-            {"status_file": "research-log/STATUS.md"},
+            {"status_file": "research-log/STATUS.md"},  # 研究ごとのフォルダの外
+            {"status_file": "research-log/other/STATUS.md"},
+            {"status_file": "research-log/{name}/journal.jsonl"},  # research-auto の記録
+            {"conclusions_file": "research-log/{name}/reports/C.md"},
+            {"conclusions_file": "research-log/{name}/STATUS.md"},  # 研究の状況のファイルと同じ
             {"frozen_files": "RESEARCH_SUMMARY.md"},
-            {"frozen_files": ["RESEARCH_STATUS.md"]},
+            {"frozen_files": ["/abs/*.md"]},
+            {"frozen_files": ["research-log/*"]},  # journal.jsonl などに当たる
+            {"frozen_files": ["research-log/*/STATUS.md"]},  # 研究の状況のファイルに当たる
+            {"status_file": "docs/S.md", "frozen_files": ["docs/S.md"]},
             {"status_max_chars": 10},
         ):
             with self.assertRaises(UserError, msg=bad):
                 Settings.from_dict({**base, **bad})
+
+    def test_settings_saved_by_the_previous_version_switch_to_per_research_files(self):
+        old = Settings.from_dict({"manager": {"backend": "mock"}, "worker": {"backend": "mock"}}).to_dict()
+        old.update(status_file="RESEARCH_STATUS.md", frozen_files=["RESEARCH_SUMMARY.md"])
+        del old["conclusions_file"]
+        data, switched = upgrade_stored(old)
+        self.assertTrue(switched)
+        s = Settings.from_dict(data)
+        self.assertEqual(s.status_path("a"), "research-log/a/STATUS.md")
+        self.assertEqual(s.conclusions_path("a"), "research-log/a/CONCLUSIONS.md")
+        self.assertEqual(s.frozen_files, ["RESEARCH_SUMMARY.md", "research-log/*/CONCLUSIONS.md"])
+        self.assertEqual(old["status_file"], "RESEARCH_STATUS.md")  # 元の辞書は変えない
+        # 利用者が変えていた値はそのまま
+        data, switched = upgrade_stored({**old, "status_file": "docs/S.md", "frozen_files": ["X.md"]})
+        self.assertFalse(switched)
+        self.assertEqual((data["status_file"], data["frozen_files"]), ("docs/S.md", ["X.md"]))
+        self.assertEqual(data["conclusions_file"], "research-log/{name}/CONCLUSIONS.md")
+        # 今の版で保存した設定は変えない
+        new = Settings.from_dict(data).to_dict()
+        self.assertEqual(upgrade_stored(new), (new, False))
 
 
 class PromptTest(unittest.TestCase):
@@ -123,9 +161,34 @@ class PromptTest(unittest.TestCase):
             last_diff="d", title="t", max_file_mb="50", instructions="i", success_criteria="s", error="e", directions="x",
             disk="D", research_started="2026-12-05 10:00", summary_path="research-log/s/reports/x-summary.md",
             edit_rule="e", log_dir="research-log/s", status_section="\n## s\n", file_rules="- f", reading_extra="",
+            name="s", now="2026-12-12 10:00", conclusions_path="research-log/s/CONCLUSIONS.md", conclusions_name="CONCLUSIONS.md",
+            conclusions_state="まだありません", status_path="research-log/s/STATUS.md", others="（ありません）",
         )
-        for name in ("manager.md", "manager_retry.md", "worker.md", "stop.md", "continue.md", "summary.md"):
+        for name in ("manager.md", "manager_retry.md", "worker.md", "stop.md", "continue.md", "summary.md", "conclude.md"):
             self.assertNotIn("{{", render(name, **values), name)
+
+    def test_conclude_prompt_keeps_the_section_numbers_of_the_status_file(self):
+        text = render("conclude.md", conclusions_path="research-log/s/CONCLUSIONS.md", conclusions_name="CONCLUSIONS.md", name="s", cycle=7)
+        sections = [
+            "1. 研究目的（要約）", "2. 結論", "3. 主張と根拠", "4. 確かめられたこと", "5. 否定されたこと、条件つきになったこと",
+            "6. 決めたこと", "7. 残った問い", "8. 成果物の場所", "9. 確定の記録",
+        ]
+        positions = [text.index(x) for x in sections]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("1〜7 節の番号は、研究の状況のファイルの 1〜7 節と同じです", text)
+        self.assertIn("この研究は、サイクル 7 までを確定しました。結論・主張・根拠は `research-log/s/CONCLUSIONS.md` にあります。", text)
+        self.assertIn("（なし。続けるときは CONCLUSIONS.md の「残った問い」から）", text)
+        self.assertIn("JSON は要りません", text)
+
+    def test_history_shows_conclusions(self):
+        entries = [
+            {"type": "cycle", "cycle": 1, "task": {"title": "A"}, "result": "done"},
+            {"type": "conclude", "cycle": 1, "ok": True, "conclusions_path": "research-log/s/CONCLUSIONS.md"},
+            {"type": "conclude", "cycle": 1, "ok": False, "detail": "確定版のファイルが書き換えられていません"},
+        ]
+        text = format_history(entries, 10)
+        self.assertIn("サイクル 1 までを確定版（`research-log/s/CONCLUSIONS.md`）にまとめました", text)
+        self.assertIn("サイクル 1 までの確定に失敗しました（確定版のファイルが書き換えられていません）", text)
 
     def test_history_maps_evaluation_to_previous_cycle(self):
         entries = [
@@ -206,6 +269,26 @@ class StateAndLockTest(unittest.TestCase):
         self.assertEqual(store.stop_mode(), "now")
         store.clear_stop()
         self.assertIsNone(store.stop_mode())
+        self.assertEqual(store.request_stop(mode="conclude"), "conclude")
+        self.assertEqual(store.request_stop(), "now")
+        store.clear_stop()
+
+    def test_conclude_request_is_cleared_only_when_it_is_the_same_request(self):
+        store = SessionStore(self.dir, "s1")
+        self.assertFalse(store.conclude_requested())
+        self.assertIsNone(store.conclude_token())
+        first = store.request_conclude()
+        self.assertTrue(store.conclude_requested())
+        self.assertEqual(store.conclude_token(), first)
+        # 確定の途中で出た新しい予約は、前の予約の印では外さない
+        store.conclude_path.write_text('{"requested_at": "later"}')
+        store.clear_conclude(first)
+        self.assertTrue(store.conclude_requested())
+        store.clear_conclude("later")
+        self.assertFalse(store.conclude_requested())
+        store.request_conclude()
+        store.clear_conclude()
+        self.assertFalse(store.conclude_requested())
 
     def test_lock(self):
         path = self.dir / "lock"

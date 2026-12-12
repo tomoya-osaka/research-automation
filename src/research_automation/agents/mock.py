@@ -7,12 +7,15 @@ MockWorker は別のプロセス（mock_worker_proc）として動き、Controll
 設定（[manager] / [worker] に書く。サイクル番号のリストで、そのサイクルだけ動きを変える）:
   manager: delay_s, fail_cycles, broken_json_once_cycles, broken_json_always_cycles, suggest_stop,
            write_status（研究の状況のファイルに 1 行足す）, other_file_cycles（状況のファイル以外も書く）,
-           frozen_edit_cycles（確定版のファイルを書き換える）, record_prompts（指示を <セッション>/manager_prompts/ に残す）,
+           frozen_edit_cycles（確定版の一覧のファイルを書き換える）, record_prompts（指示を <セッション>/manager_prompts/ に残す）,
+           確定（kind=conclude）では、確定版を書き、研究の状況のファイルを整理する。conclude_noop（何も書かない）,
+           conclude_other_file（ほかのファイルとほかの確定版も書き換える）, conclude_delay_s（確定のターンにかかる秒数）,
            tasks（[{title, instructions, success_criteria, request_to_user}, ...]。サイクル 1 から順に使い、尽きたら最後のものを繰り返す。
            本物の Worker との接続確認で、Manager だけ Mock にするときに使う）
   worker:  duration_s, ignore_interrupt, write_files, fail_cycles, needs_human_cycles, needs_human_s,
            status_edit_cycles, frozen_edit_cycles（研究の状況のファイル、確定版のファイルを書き換える）,
-           big_file_cycles, big_file_mb, switch_branch_cycles, push_attempt_cycles, merge_to_main_cycles
+           big_file_cycles, big_file_mb, switch_branch_cycles, push_attempt_cycles, merge_to_main_cycles,
+           edit_files（[{cycle, path}, ...]。そのサイクルで、指定したファイルを書き換えるか作る）
 """
 
 from __future__ import annotations
@@ -54,6 +57,8 @@ class MockManager(Agent):
             status, reply = TurnStatus.FAILED, "（モック）Manager が失敗しました"
         elif kind == "stop":
             reply = "（モック）止めました"
+        elif kind == "conclude":
+            reply = self._conclude(cycle, prompt)
         elif (kind == "decide" and cycle in _cycles(self.config, "broken_json_once_cycles") | _cycles(self.config, "broken_json_always_cycles")) or (
             kind == "retry" and cycle in _cycles(self.config, "broken_json_always_cycles")
         ):
@@ -63,8 +68,41 @@ class MockManager(Agent):
             new = [line.split(": ", 1)[-1] for line in prompt.splitlines() if line.startswith("- 【新規】")]
             self._edit_files(cycle, prompt)
             reply = self._decision(cycle, new)
-        self._turns[turn_id] = {"status": status, "reply": reply, "start": time.monotonic(), "interrupted": False}
+        delay = float(self.config.get("conclude_delay_s" if kind == "conclude" else "delay_s", 0))
+        self._turns[turn_id] = {"status": status, "reply": reply, "start": time.monotonic(), "delay": delay, "interrupted": False}
         return turn_id
+
+    def _conclude(self, cycle: int, prompt: str) -> str:
+        """本物の Manager の代わりに、確定版を書き、研究の状況のファイルを整理する。"""
+        if self.config.get("conclude_noop"):
+            return "（モック）確定版は書きませんでした。"
+        wt = self.ctx.worktree
+        conc = re.search(r"- この研究の確定版: `([^`]+)`", prompt)
+        status = re.search(r"- 研究の状況のファイル: `([^`]+)`", prompt)
+        if not conc:
+            return "（モック）確定版の置き場所が指示にありません。"
+        path = wt / conc.group(1)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = f"- サイクル {cycle} までを確定（モック）\n"
+        if path.exists():
+            text = path.read_text(encoding="utf-8") + record
+        else:
+            sections = ["研究目的（要約）", "結論", "主張と根拠", "確かめられたこと", "否定されたこと、条件つきになったこと", "決めたこと", "残った問い", "成果物の場所"]
+            text = f"# 確定版（モック）\n\nManager（モック、サイクル {cycle}）\n\n"
+            text += "".join(f"## {i}. {name}\n\n（モック）\n\n" for i, name in enumerate(sections, 1))
+            text += "## 9. 確定の記録\n\n" + record
+        path.write_text(text, encoding="utf-8")
+        if status:
+            (wt / status.group(1)).write_text(
+                f"Manager（モック、サイクル {cycle}）\n\nこの研究は、サイクル {cycle} までを確定しました。"
+                f"結論・主張・根拠は `{conc.group(1)}` にあります。\n\n## 確定していないこと\n\n（なし）\n\n## 次の計画\n\n（なし）\n",
+                encoding="utf-8",
+            )
+        if self.config.get("conclude_other_file"):
+            (wt / "manager_conclude_note.md").write_text("確定のときに Manager（モック）が書いたメモ\n", encoding="utf-8")
+            for name in re.findall(r"^- `([^`]+)`（", prompt, flags=re.MULTILINE):
+                (wt / name).write_text("Manager（モック）が確定のときにほかの確定版を書き換えました\n", encoding="utf-8")
+        return f"（モック）サイクル {cycle} までを確定しました。\n- 結論 1\n- 結論 2\n- 結論 3\n"
 
     def _edit_files(self, cycle: int, prompt: str) -> None:
         """本物の Manager の代わりに、研究の状況のファイルを書き換える（設定したときだけ）。"""
@@ -76,7 +114,8 @@ class MockManager(Agent):
             path.write_text(text + f"- サイクル {cycle}: Manager（モック）が更新\n", encoding="utf-8")
         if cycle in _cycles(self.config, "other_file_cycles"):
             (wt / f"manager_note_{cycle}.md").write_text("Manager（モック）が書いたメモ\n", encoding="utf-8")
-        for name in re.findall(r"確定版のファイル（`([^`]+)`", prompt) if cycle in _cycles(self.config, "frozen_edit_cycles") else []:
+        # 「確定版の一覧」の行（「- `パス`（最後のコミット …）」）
+        for name in re.findall(r"^- `([^`]+)`（", prompt, flags=re.MULTILINE) if cycle in _cycles(self.config, "frozen_edit_cycles") else []:
             (wt / name).write_text("Manager（モック）が確定版を書き換えました\n", encoding="utf-8")
 
     def _decision(self, cycle: int, directions: list[str]) -> str:
@@ -111,7 +150,7 @@ class MockManager(Agent):
 
     def wait_turn(self, turn_id: str, timeout_s: float) -> TurnState:
         t = self._get(turn_id)
-        delay = float(self.config.get("delay_s", 0))
+        delay = float(t.get("delay", self.config.get("delay_s", 0)))
         remaining = t["start"] + delay - time.monotonic()
         if remaining > 0 and not t["interrupted"]:
             time.sleep(min(timeout_s, remaining))

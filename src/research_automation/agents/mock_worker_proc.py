@@ -71,6 +71,12 @@ def main(turn_dir: str) -> int:
             if m:
                 (wt / m.group(1)).write_text("Worker（モック）が確定版を書き換えました\n", encoding="utf-8")
                 notes.append(f"{m.group(1)} を書き換えました")
+        for item in params.get("edit_files") or []:
+            if int(item.get("cycle", 0)) == cycle:
+                target = wt / str(item["path"])
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("Worker（モック）が書き換えました\n", encoding="utf-8")
+                notes.append(f"{item['path']} を書き換えました")
         if cycle in _cycles(params, "big_file_cycles"):
             out.mkdir(exist_ok=True)
             size = int(float(params.get("big_file_mb", 2)) * 1_000_000)

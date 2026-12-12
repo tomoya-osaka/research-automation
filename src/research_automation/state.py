@@ -4,7 +4,9 @@
   state.json       状態（原子的に書き換える）
   lock             二重起動防止のロック（flock）。中身はループのプロセスの PID
   stop.request     Stop の指示（置かれていたらループが止まる）。mode が now（すぐ止める）、
-                   after_task（今のタスクが終わってから止める）、summary（今のタスクの後、成果のまとめを書かせてから止める）
+                   after_task（今のタスクが終わってから止める）、summary（今のタスクの後、成果のまとめを書かせてから止める）、
+                   conclude（今のタスクの後、Manager に確定版を書かせてから止める）
+  conclude.request 確定の予約（research-auto conclude）。ループが今のサイクルの後に確定版を書かせ、研究を続ける
   controller.log   ログ
   controller.out   バックグラウンドのプロセスの標準出力
   directions.jsonl 利用者からの方針の指示（research-auto direct）。ループが次の Manager への依頼に含める
@@ -33,11 +35,13 @@ STOP_UNCONFIRMED = "stop_unconfirmed"  # Worker の停止を確認できない�
 STOP_NOW = "now"
 STOP_AFTER_TASK = "after_task"
 STOP_SUMMARY = "summary"
-STOP_MODES = (STOP_NOW, STOP_AFTER_TASK, STOP_SUMMARY)
+STOP_CONCLUDE = "conclude"
+STOP_MODES = (STOP_NOW, STOP_AFTER_TASK, STOP_SUMMARY, STOP_CONCLUDE)
 STOP_MODE_JA = {
     STOP_NOW: "すぐに止める",
     STOP_AFTER_TASK: "今のタスクが終わってから止める",
     STOP_SUMMARY: "今のタスクが終わったら、成果のまとめを書かせてから止める",
+    STOP_CONCLUDE: "今のタスクが終わったら、確定版を書かせてから止める",
 }
 
 ACTIVE = {STARTING, RUNNING, STOPPING}
@@ -91,6 +95,11 @@ class SessionState:
     last_diff: str | None = None  # 直前のサイクルの変更の概要
     last_report_path: str | None = None  # 停止時のまとめ
     summary_path: str | None = None  # Worker が書いた成果のまとめ（stop --summary）
+    # 確定版を書いている途中: {"requested_at", "started_at", "cycle", "via"}。via は
+    # "reserved"（conclude の予約）、"stop"（stop --conclude）、"stopped"（止まっているセッションの conclude）
+    concluding: dict[str, Any] | None = None
+    # 前回の確定: {"at", "cycle", "ok", "path", "commit", "detail", "requested_at"}
+    last_conclude: dict[str, Any] | None = None
     # Worktree で起動したエージェントのチャット {"worker": "orca_session_id:..."}
     agent_sessions: dict[str, str] = field(default_factory=dict)
     # Manager に伝え終えた方針の指示の番号
@@ -115,6 +124,7 @@ class SessionStore:
         self.out_path = self.dir / "controller.out"
         self.unconfirmed_note_path = self.dir / "stop_unconfirmed.md"
         self.directions_path = self.dir / "directions.jsonl"
+        self.conclude_path = self.dir / "conclude.request"
 
     def exists(self) -> bool:
         return self.state_path.exists()
@@ -153,6 +163,31 @@ class SessionStore:
 
     def clear_stop(self) -> None:
         self.stop_path.unlink(missing_ok=True)
+
+    def request_conclude(self, requested_by: str = "cli") -> str:
+        """確定の予約を置き、予約の印（日時）を返す。"""
+        token = now_iso()
+        write_json_atomic(self.conclude_path, {"requested_at": token, "by": requested_by})
+        return token
+
+    def conclude_requested(self) -> bool:
+        return self.conclude_path.exists()
+
+    def conclude_token(self) -> str | None:
+        """確定の予約の印。予約がなければ None。読めない予約は空の印にする。"""
+        try:
+            data = read_json(self.conclude_path)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            return "" if self.conclude_path.exists() else None
+        return str(data.get("requested_at") or "") if isinstance(data, dict) else ""
+
+    def clear_conclude(self, token: str | None = None) -> None:
+        """確定の予約を外す。token を渡したときは、同じ予約のときだけ外す（確定の途中で出た新しい予約は残す）。"""
+        if token is not None and self.conclude_token() not in (token, None):
+            return
+        self.conclude_path.unlink(missing_ok=True)
 
     def directions(self) -> list[dict[str, Any]]:
         if not self.directions_path.exists():

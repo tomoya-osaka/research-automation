@@ -147,6 +147,49 @@ def has_changes(wt: Path) -> bool:
     return bool(status_lines(wt))
 
 
+def changed_files(wt: Path) -> set[str]:
+    """HEAD から変わったファイル（ステージ済み、まだの変更、追っていない新しいファイル）。名前の変更は前後の両方。
+
+    -z で読むので、日本語などのパスも引用符やエスケープなしで返す。
+    """
+    out = git(wt, "status", "--porcelain", "-z", "--untracked-files=all", strip=False)
+    items = out.split("\0")
+    paths: set[str] = set()
+    i = 0
+    while i < len(items):
+        item = items[i]
+        i += 1
+        if len(item) < 4:
+            continue
+        paths.add(item[3:])
+        if item[0] in "RC" and i < len(items):
+            paths.add(items[i])  # 名前を変える前のパス
+            i += 1
+    return paths
+
+
+def head_files(wt: Path) -> list[str]:
+    """HEAD にあるファイルの一覧。"""
+    out = git(wt, "ls-tree", "-r", "-z", "--name-only", "HEAD", strip=False)
+    return [p for p in out.split("\0") if p]
+
+
+def in_head(wt: Path, path: str) -> bool:
+    return git_ok(wt, "cat-file", "-e", f"HEAD:{path}")
+
+
+def last_commit_date(wt: Path, path: str) -> str | None:
+    """path を最後に変えたコミットの日付（YYYY-MM-DD）。コミットされていなければ None。"""
+    out = git(wt, "log", "-1", "--format=%cs", "--", path, check=False)
+    return out or None
+
+
+def commit_files(wt: Path, commit: str) -> list[str]:
+    """コミットで変わったファイルの一覧。"""
+    out = git(wt, "show", "--name-only", "-z", "--format=", commit, strip=False)
+    return [p.strip("\n") for p in out.split("\0") if p.strip("\n")]
+
+
 # --- コミット -----------------------------------------------------------------
 
 
@@ -214,6 +257,18 @@ def restore_from_head(wt: Path, path: str) -> bool:
     if git_ok(wt, "diff", "--quiet", "HEAD", "--", path):
         return False
     git(wt, "checkout", "HEAD", "--", path)
+    return True
+
+
+def remove_new_file(wt: Path, path: str) -> bool:
+    """HEAD にないファイルが作られていたら消す（index に入っていれば外す）。消したら True。"""
+    if in_head(wt, path):
+        return False
+    target = wt / path
+    if not target.is_file() and not target.is_symlink():
+        return False
+    git(wt, "rm", "--cached", "--quiet", "--ignore-unmatch", "--", path, check=False)
+    target.unlink()
     return True
 
 

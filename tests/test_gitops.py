@@ -199,3 +199,36 @@ class StatusFileGitTest(GitTestCase):
         self.assertFalse((log / "session.json").exists())
         self.assertEqual(self.git(self.repo, "status", "--porcelain").stdout, "")
         self.assertIn("研究の記録を research-log/a/ に移す", self.git(self.repo, "log", "-1", "--format=%s").stdout)
+
+
+class GlobGuardGitTest(GitTestCase):
+    """確定版のパターンで使う、HEAD のファイルと変わったファイルの一覧、新しいファイルの削除。"""
+
+    def test_changed_files_reads_non_ascii_names_and_renames(self):
+        from research_automation.gitops import changed_files, head_files
+
+        (self.repo / "記録.md").write_text("x\n")
+        (self.repo / "dir").mkdir()
+        (self.repo / "dir" / "new.md").write_text("y\n")
+        self.git(self.repo, "mv", "README.md", "README2.md")
+        self.assertEqual(changed_files(self.repo), {"記録.md", "dir/new.md", "README.md", "README2.md"})
+        self.assertEqual(head_files(self.repo), ["README.md"])
+
+    def test_remove_new_file_keeps_files_in_head(self):
+        from research_automation.gitops import commit_files, commit_paths, in_head, last_commit_date, remove_new_file
+
+        (self.repo / "log").mkdir()
+        (self.repo / "log" / "C.md").write_text("新しい\n")
+        self.git(self.repo, "add", "log/C.md")
+        self.assertFalse(in_head(self.repo, "log/C.md"))
+        self.assertIsNone(last_commit_date(self.repo, "log/C.md"))
+        self.assertTrue(remove_new_file(self.repo, "log/C.md"))
+        self.assertFalse((self.repo / "log" / "C.md").exists())
+        self.assertEqual(self.git(self.repo, "status", "--porcelain").stdout, "")
+        self.assertFalse(remove_new_file(self.repo, "README.md"))
+        self.assertFalse(remove_new_file(self.repo, "missing.md"))
+        (self.repo / "log" / "C.md").write_text("確定\n")
+        (self.repo / "S.md").write_text("状況\n")
+        sha = commit_paths(self.repo, "確定", ["log/C.md", "S.md"])
+        self.assertEqual(sorted(commit_files(self.repo, sha)), ["S.md", "log/C.md"])
+        self.assertRegex(last_commit_date(self.repo, "log/C.md") or "", r"^\d{4}-\d{2}-\d{2}$")

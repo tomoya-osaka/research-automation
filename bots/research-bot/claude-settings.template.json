@@ -7,6 +7,7 @@
       "Bash(research-auto stop *)",
       "Bash(research-auto resume *)",
       "Bash(research-auto direct *)",
+      "Bash(research-auto conclude *)",
       "Bash(research-auto digest *)",
       "Bash(research-auto digest)",
       "Bash(df -h*)",

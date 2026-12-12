@@ -535,13 +535,17 @@ class DigestTest(ScenarioTestCase):
 
 
 class StatusFileTest(ScenarioTestCase):
-    """研究の状況のファイル（Manager が書く）と確定版のファイル（誰も書き換えない）。"""
+    """研究の状況のファイル（研究ごと。Manager が書く）と確定版のファイル（誰も書き換えない）。"""
 
     FROZEN = "# 確定版のまとめ\n\nフェーズ 1〜6 まで確定。\n"
+    # main にマージ済みの、別の研究の確定版
+    OTHER = "# 別の研究の確定版\n\n## 2. 結論\n\n- 別の研究の結論です。\n"
 
     def setUp(self) -> None:
         super().setUp()
         (self.repo / "RESEARCH_SUMMARY.md").write_text(self.FROZEN, encoding="utf-8")
+        (self.repo / "research-log" / "other").mkdir(parents=True)
+        (self.repo / "research-log" / "other" / "CONCLUSIONS.md").write_text(self.OTHER, encoding="utf-8")
         self.git(self.repo, "add", ".")
         self.git(self.repo, "commit", "--quiet", "-m", "確定版")
         self.git(self.repo, "push", "--quiet", "origin", "main")
@@ -551,46 +555,70 @@ class StatusFileTest(ScenarioTestCase):
         return self.git(self.repo, "show", f"research/{name}:{path}").stdout
 
     def test_manager_writes_the_status_and_others_cannot_change_guarded_files(self):
-        name = self.start(
+        name = "t1"
+        status_rel, own = f"research-log/{name}/STATUS.md", f"research-log/{name}/CONCLUSIONS.md"
+        other = "research-log/other/CONCLUSIONS.md"
+        self.start(
+            name,
             manager={"write_status": True, "other_file_cycles": [2], "record_prompts": True},
-            worker={"frozen_edit_cycles": [1], "status_edit_cycles": [2]},
+            worker={
+                "frozen_edit_cycles": [1],
+                "status_edit_cycles": [2],
+                # 別の研究の確定版を書き換え（サイクル 2）、この研究の確定版を勝手に作る（サイクル 3）
+                "edit_files": [{"cycle": 2, "path": other}, {"cycle": 3, "path": own}],
+            },
         )
         self.wait_for(name, lambda i: i["cycle"] >= 3, what="3 サイクル")
         self.assertEqual(self.stop(name).returncode, 0)
 
-        # Manager の更新は、サイクルごとに別のコミットになる
+        # Manager の更新は、サイクルごとに別のコミットになる。研究の状況のファイルは研究ごとのフォルダにある
         subjects = self.subjects(name)
         for n in (1, 2, 3):
             self.assertIn(f"[research-auto] {name} サイクル {n}: 研究の状況を更新", subjects)
-        status = self.show(name, "RESEARCH_STATUS.md")
+        status = self.show(name, status_rel)
         for n in (1, 2, 3):
             self.assertIn(f"- サイクル {n}: Manager（モック）が更新", status)
+        self.assertFalse((self.worktree(name) / "RESEARCH_STATUS.md").exists())
         # Worker が書き換えた研究の状況と確定版は、元に戻ってからコミットされる
         self.assertNotIn("Worker（モック）", status)
         self.assertEqual(self.show(name, "RESEARCH_SUMMARY.md"), self.FROZEN)
+        self.assertEqual(self.show(name, other), self.OTHER)
+        # 確定の外で作られたこの研究の確定版は、消してからコミットする
+        files = self.git(self.repo, "ls-tree", "-r", "--name-only", f"research/{name}").stdout.split()
+        self.assertNotIn(own, files)
+        self.assertFalse((self.worktree(name) / own).exists())
         cycles = {e["cycle"]: e for e in self.journal(name) if e.get("type") == "cycle"}
         self.assertEqual(cycles[1]["restored_files"], ["RESEARCH_SUMMARY.md"])
-        self.assertEqual(cycles[2]["restored_files"], ["RESEARCH_STATUS.md"])
+        self.assertEqual(cycles[2]["restored_files"], [other, status_rel])
         self.assertEqual(cycles[2]["manager_other_changes"], ["manager_note_2.md"])
+        self.assertEqual(cycles[3]["restored_files"], [own])
         self.assertTrue(cycles[3]["status_updated"])
-        self.assertNotIn("restored_files", cycles[3])
 
-        # Manager には、研究の状況の中身と決まりが届く。Worker には書き換えない決まりが届く
+        # Manager には、研究の状況の中身と決まり、確定版の一覧（パスと日付だけ）が届く
         prompts = sorted((self.home / "sessions" / name / "manager_prompts").glob("002-decide-*.md"))
         manager_prompt = prompts[0].read_text()
-        self.assertIn("## 研究の状況のファイル（`RESEARCH_STATUS.md`）", manager_prompt)
+        self.assertIn(f"## 研究の状況のファイル（`{status_rel}`）", manager_prompt)
         self.assertIn("- サイクル 1: Manager（モック）が更新", manager_prompt)
-        self.assertIn("確定版のファイル（`RESEARCH_SUMMARY.md`）", manager_prompt)
+        self.assertIn("## 確定版の一覧", manager_prompt)
+        self.assertIn("- `RESEARCH_SUMMARY.md`（最後のコミット ", manager_prompt)
+        self.assertIn(f"- `{other}`（最後のコミット ", manager_prompt)
+        self.assertNotIn("別の研究の結論です", manager_prompt)  # 中身は載せない
+        self.assertNotIn("必ず読んでください", manager_prompt)  # この研究の確定版はまだない
+        self.assertIn("1 行とパスだけを残してください", manager_prompt)
         self.assertIn(f"`research-log/{name}/journal.jsonl`", manager_prompt)
         worker_prompt = (self.mock_turn_dirs(name)[0] / "prompt.md").read_text()
-        self.assertIn("研究の状況のファイル（`RESEARCH_STATUS.md`）は Manager が書くファイルです", worker_prompt)
-        self.assertIn("確定版のファイル（`RESEARCH_SUMMARY.md`）は書き換えないでください", worker_prompt)
+        self.assertIn(f"研究の状況のファイル（`{status_rel}`）は Manager が書くファイルです", worker_prompt)
+        self.assertIn(f"確定版のファイル（`RESEARCH_SUMMARY.md`、`{other}`）は、確定した研究のまとめです", worker_prompt)
+        self.assertIn(f"この研究の確定版（`{own}`）は、利用者に頼まれたときに Manager だけが書くファイルです。作らないでください", worker_prompt)
 
         info = self.status(name)
-        self.assertTrue(info["status_path"].endswith("RESEARCH_STATUS.md"))
+        self.assertTrue(info["status_path"].endswith(status_rel))
+        self.assertIsNone(info["conclusions_path"])
         self.assertIn("研究の状況（Manager が毎サイクル更新）", self.cli("status", name).stdout)
         digest = self.cli("digest", name, "--peek").stdout
         self.assertIn("元に戻しました: RESEARCH_SUMMARY.md", digest)
+        self.assertIn(f"元に戻しました: {other}, {status_rel}", digest)
+        self.assertIn(f"元に戻しました: {own}", digest)
         self.assertIn("Manager が研究の状況のファイル以外を変えました: manager_note_2.md", digest)
         report = Path(info["last_report_path"]).read_text()
         self.assertIn("研究の状況（Manager が毎サイクル更新しているもの）", report)
@@ -618,6 +646,38 @@ class StatusFileTest(ScenarioTestCase):
         self.assertFalse((wt / "research-log" / "journal.jsonl").exists())
         self.assertEqual(self.git(wt, "status", "--porcelain").stdout, "")
 
+    def test_resume_switches_a_session_of_the_previous_version_to_its_own_status_file(self):
+        name = self.start(manager={"record_prompts": True})
+        self.wait_for(name, lambda i: i["cycle"] >= 1, what="サイクル 1")
+        self.assertEqual(self.stop(name).returncode, 0)
+        # 前の版で始めた研究にする: 一番上の RESEARCH_STATUS.md と、前の版の設定
+        wt = self.worktree(name)
+        (wt / "RESEARCH_STATUS.md").write_text("# 前の版の研究の状況\n", encoding="utf-8")
+        self.git(wt, "add", ".")
+        self.git(wt, "commit", "--quiet", "-m", "前の版の研究の状況")
+        state_path = self.home / "sessions" / name / "state.json"
+        state = json.loads(state_path.read_text())
+        state["settings"].update(status_file="RESEARCH_STATUS.md", frozen_files=["RESEARCH_SUMMARY.md"])
+        del state["settings"]["conclusions_file"]
+        state_path.write_text(json.dumps(state, ensure_ascii=False))
+        self.assertTrue(self.status(name)["status_path"].endswith("/RESEARCH_STATUS.md"))  # 切り替えるまでは前の場所
+
+        r = self.cli("resume", name)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"研究ごとのファイル（research-log/{name}/STATUS.md）に切り替えました", r.stdout)
+        last = self.status(name)["cycle"]
+        self.wait_for(name, lambda i: i["cycle"] >= last + 1, what="再開後のサイクル")
+        self.assertEqual(self.stop(name).returncode, 0)
+        # 止める前に同じサイクルの指示があることがあるので、いちばん新しいものを読む
+        found = (self.home / "sessions" / name / "manager_prompts").glob(f"{last + 1:03d}-decide-*.md")
+        prompt = max(found, key=lambda x: x.stat().st_mtime_ns).read_text()
+        self.assertIn(f"## 研究の状況のファイル（`research-log/{name}/STATUS.md`）", prompt)
+        self.assertIn("一番上の `RESEARCH_STATUS.md` は、研究ごとにファイルを分ける前の", prompt)
+        # 前の版の研究の状況のファイルは消さない
+        self.assertEqual(self.show(name, "RESEARCH_STATUS.md"), "# 前の版の研究の状況\n")
+        settings = json.loads(state_path.read_text())["settings"]
+        self.assertEqual(settings["conclusions_file"], "research-log/{name}/CONCLUSIONS.md")
+
     def test_start_refuses_a_name_whose_log_is_already_merged(self):
         (self.repo / "research-log" / "t1").mkdir(parents=True)
         (self.repo / "research-log" / "t1" / "session.json").write_text('{"name": "t1"}\n')
@@ -631,3 +691,233 @@ class StatusFileTest(ScenarioTestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("同じ名前の研究がマージされています", r.stderr)
         self.assertFalse(self.worktree("t1").exists())
+
+
+class ConcludeTest(ScenarioTestCase):
+    """ここまでを確定する（research-auto conclude、stop --conclude）。Manager がこの研究の確定版を書く。"""
+
+    SUMMARY = "# 確定版のまとめ\n"
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.repo / "RESEARCH_SUMMARY.md").write_text(self.SUMMARY, encoding="utf-8")
+        self.git(self.repo, "add", ".")
+        self.git(self.repo, "commit", "--quiet", "-m", "確定版")
+        self.git(self.repo, "push", "--quiet", "origin", "main")
+        self.initial = self.git(self.repo, "rev-parse", "HEAD").stdout.strip()
+
+    def show(self, name: str, path: str, rev: str | None = None) -> str:
+        return self.git(self.repo, "show", f"{rev or 'research/' + name}:{path}").stdout
+
+    def files_of(self, sha: str) -> list[str]:
+        return sorted(self.git(self.repo, "show", "--name-only", "--format=", sha).stdout.split())
+
+    def concludes(self, name: str) -> list[dict]:
+        return [e for e in self.journal(name) if e.get("type") == "conclude"]
+
+    def manager_prompt(self, name: str, cycle: int, kind: str) -> str:
+        found = list((self.home / "sessions" / name / "manager_prompts").glob(f"{cycle:03d}-{kind}-*.md"))
+        self.assertTrue(found, f"サイクル {cycle} の {kind} の指示がありません")
+        # 止める前に同じサイクルの指示があることがあるので、いちばん新しいものを読む
+        return max(found, key=lambda x: x.stat().st_mtime_ns).read_text()
+
+    def test_conclude_while_running_runs_after_the_cycle_and_the_research_continues(self):
+        name = self.start(manager={"write_status": True, "record_prompts": True, "conclude_other_file": True}, worker={"duration_s": 1.5})
+        conc, status_rel = f"research-log/{name}/CONCLUSIONS.md", f"research-log/{name}/STATUS.md"
+        cycle = self.wait_worker_running(name)["current_task"]["cycle"]
+        r = self.cli("conclude", name)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("確定を予約しました", r.stdout)
+        self.assertIn(f"サイクル {cycle} の Worker", r.stdout)
+        self.assertTrue(self.status(name)["conclude_requested"])
+        self.assertIn("確定の予約: 今のサイクルが終わったら、Manager に確定版を書かせます（研究は続けます）", self.cli("status", name).stdout)
+        r = self.cli("conclude", name)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("確定はすでに予約されています", r.stderr)
+
+        info = self.wait_for(
+            name, lambda i: (i.get("last_conclude") or {}).get("ok") and i["cycle"] >= cycle + 1, timeout=40, what="確定の後のサイクル"
+        )
+        self.assertEqual(info["status"], "running")
+        self.assertFalse(info["conclude_requested"])
+        self.assertEqual(info["last_conclude"]["cycle"], cycle)
+        self.assertTrue(info["conclusions_path"].endswith(conc))
+        self.assertIn("前回の確定: ", self.cli("status", name).stdout)
+        self.assertEqual(self.stop(name).returncode, 0)
+
+        # 確定は、今のサイクルのコミットの後、次の Manager の判断の前
+        journal = self.journal(name)
+        order = [(e["type"], e.get("cycle")) for e in journal if e.get("type") in ("cycle", "conclude")]
+        i = order.index(("conclude", cycle))
+        self.assertEqual((order[i - 1], order[i + 1]), (("cycle", cycle), ("cycle", cycle + 1)))
+        entry = self.concludes(name)[0]
+        self.assertTrue(entry["ok"])
+        self.assertEqual(entry["via"], "reserved")
+        self.assertEqual(sorted(entry["changed_files"]), sorted([conc, status_rel]))
+        self.assertEqual(entry["restored_files"], ["RESEARCH_SUMMARY.md"])  # ほかの確定版は元に戻す
+        self.assertEqual(entry["manager_other_changes"], ["manager_conclude_note.md"])  # 記録して、戻さない
+        self.assertIn(f"サイクル {cycle} までを確定しました", entry["report"])
+        # 確定のコミットには、確定版と研究の状況のファイルの 2 つだけが入る
+        self.assertEqual(self.files_of(entry["commit"]), sorted([conc, status_rel]))
+        subjects = self.subjects(name)
+        self.assertIn(f"[research-auto] {name}: 確定（サイクル {cycle} まで）", subjects)
+        self.assertIn(f"[research-auto] {name}: 確定の記録（サイクル {cycle} まで）", subjects)
+        self.assertIn("## 9. 確定の記録", self.show(name, conc))
+        self.assertIn(f"この研究は、サイクル {cycle} までを確定しました", self.show(name, status_rel, entry["commit"]))
+        self.assertEqual(self.show(name, "RESEARCH_SUMMARY.md"), self.SUMMARY)
+        files = self.git(self.repo, "ls-tree", "-r", "--name-only", f"research/{name}").stdout.split()
+        self.assertIn("manager_conclude_note.md", files)  # 次のサイクルのコミットに入る
+
+        # 確定の指示と、確定の後の Manager の指示
+        conclude_prompt = self.manager_prompt(name, cycle, "conclude")
+        self.assertIn(f"- この研究の確定版: `{conc}`", conclude_prompt)
+        self.assertIn("1〜7 節の番号は、研究の状況のファイルの 1〜7 節と同じです", conclude_prompt)
+        self.assertIn("- `RESEARCH_SUMMARY.md`（最後のコミット ", conclude_prompt)
+        after = self.manager_prompt(name, cycle + 1, "decide")
+        self.assertIn("## 確定版の一覧", after)
+        self.assertIn(f"- `{conc}`（最後のコミット ", after)
+        self.assertIn("次のタスクを決める前に、必ず読んでください", after)
+        self.assertLess(after.index(f"- `{conc}`"), after.index("- `RESEARCH_SUMMARY.md`"))  # この研究の確定版を先に
+        self.assertIn(f"サイクル {cycle} までを確定版（`{conc}`）にまとめました", after)  # これまでの経過
+
+        digest = self.cli("digest", name, "--peek").stdout
+        self.assertIn("## 確定", digest)
+        self.assertIn(f"サイクル {cycle} までを確定しました（確定版: {conc}）", digest)
+        self.assertIn("### Manager の報告（確定したこと）", digest)
+        self.assertIn("- 前回の確定: ", digest)
+        report = Path(self.status(name)["last_report_path"]).read_text()
+        self.assertIn("## このランの確定", report)
+        self.assertIn("- この研究の確定版（利用者に頼まれて Manager が書いたもの）: `", report)
+        self.assertEqual(self.git(self.worktree(name), "status", "--porcelain").stdout, "")
+        self.assert_main_and_origin_untouched()
+
+    def test_stop_with_conclude_concludes_then_stops_and_resume_reads_the_confirmed_file(self):
+        name = self.start(manager={"record_prompts": True}, worker={"duration_s": 1.5})
+        conc = f"research-log/{name}/CONCLUSIONS.md"
+        cycle = self.wait_worker_running(name)["current_task"]["cycle"]
+        r = self.cli("stop", name, "--conclude", "--summary")
+        self.assertEqual(r.returncode, 2)  # どちらか 1 つ
+        r = self.cli("stop", name, "--conclude")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"Manager に確定版（{conc}）を書かせ", r.stdout)
+        self.assertIn("Stop の予約: 今のサイクルが終わったら、Manager に確定版を書かせてから止めます", self.cli("status", name).stdout)
+        r = self.cli("conclude", name)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("すでに予約されています", r.stderr)
+
+        info = self.wait_for(name, lambda i: i["status"] == "stopped" and not i["alive"], timeout=40, what="確定の後の正常停止")
+        self.assertEqual(info["cycle"], cycle)
+        self.assertIn("確定版を書いてから", info["stop_reason"])
+        self.assertEqual((info["last_conclude"]["ok"], info["last_conclude"]["cycle"]), (True, cycle))
+        entry = self.concludes(name)[-1]
+        self.assertEqual(entry["via"], "stop")
+        subjects = self.subjects(name)
+        self.assertLess(subjects.index(f"[research-auto] {name}: 確定（サイクル {cycle} まで）"), len(subjects) - 1)
+        self.assertTrue(subjects[-1].endswith("停止報告（正常停止）"))
+        stop_event = [e for e in self.journal(name) if e.get("event") == "stop"][-1]
+        self.assertNotIn("interrupted_task", stop_event)
+        report = Path(info["last_report_path"]).read_text()
+        self.assertIn(f"この研究の確定版（利用者に頼まれて Manager が書いたもの）: `{info['conclusions_path']}`", report)
+
+        # 確定の後も再開できる。次の Manager は、この研究の確定版を必ず読む
+        r = self.cli("resume", name)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.wait_for(name, lambda i: i["cycle"] >= cycle + 1, what="再開後のサイクル")
+        self.assertEqual(self.stop(name).returncode, 0)
+        after = self.manager_prompt(name, cycle + 1, "decide")
+        self.assertIn(f"- `{conc}`（最後のコミット ", after)
+        self.assertIn("必ず読んでください", after)
+        self.assert_main_and_origin_untouched()
+
+    def test_conclude_on_a_stopped_session_runs_in_the_background_and_stays_stopped(self):
+        name = self.start(manager={"record_prompts": True, "conclude_delay_s": 4.0})
+        conc, status_rel = f"research-log/{name}/CONCLUSIONS.md", f"research-log/{name}/STATUS.md"
+        self.wait_for(name, lambda i: i["cycle"] >= 1, what="サイクル 1")
+        self.assertEqual(self.stop(name).returncode, 0)
+        cycle = self.status(name)["cycle"]
+
+        r = self.cli("conclude", name)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("止まっているセッション", r.stdout)
+        self.assertIn("確定の処理をバックグラウンドで起動しました", r.stdout)
+        info = self.wait_for(name, lambda i: i.get("concluding") and i["alive"], what="確定の処理")
+        self.assertEqual(info["status"], "stopped")
+        self.assertIn("確定: Manager が確定版を書いています", self.cli("status", name).stdout)
+        r = self.cli("conclude", name)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("確定の処理がもう動いています", r.stderr)
+        self.assertNotEqual(self.cli("resume", name).returncode, 0)
+        self.assertIn("確定の処理（Manager が確定版を書いています）が動いています", self.cli("stop", name).stdout)
+
+        info = self.wait_for(name, lambda i: i.get("last_conclude") and not i["alive"], what="確定の処理の終わり")
+        self.assertEqual(info["status"], "stopped")
+        self.assertIsNone(info["concluding"])
+        self.assertTrue(info["last_conclude"]["ok"], info["last_conclude"])
+        entry = self.concludes(name)[-1]
+        self.assertEqual((entry["via"], entry["cycle"]), ("stopped", cycle))
+        self.assertEqual(self.files_of(entry["commit"]), sorted([conc, status_rel]))
+        subjects = self.subjects(name)
+        self.assertEqual(subjects[-2:], [f"[research-auto] {name}: 確定（サイクル {cycle} まで）", f"[research-auto] {name}: 確定の記録（サイクル {cycle} まで）"])
+        self.assertEqual(self.git(self.worktree(name), "status", "--porcelain").stdout, "")
+        self.assertIn(f"サイクル {cycle} までを確定しました", self.cli("digest", name, "--peek").stdout)
+
+        # 確定の後に再開すると、次の Manager は確定版を必ず読む
+        r = self.cli("resume", name)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.wait_for(name, lambda i: i["cycle"] >= cycle + 1, what="再開後のサイクル")
+        self.assertEqual(self.stop(name).returncode, 0)
+        self.assertIn("必ず読んでください", self.manager_prompt(name, cycle + 1, "decide"))
+        self.assert_main_and_origin_untouched()
+
+    def test_a_conclusion_that_writes_nothing_is_recorded_as_a_failure_without_committing(self):
+        name = self.start(manager={"conclude_noop": True})
+        self.wait_for(name, lambda i: i["cycle"] >= 1, what="サイクル 1")
+        self.assertEqual(self.stop(name).returncode, 0)
+        self.assertEqual(self.cli("conclude", name).returncode, 0)
+        info = self.wait_for(name, lambda i: i.get("last_conclude") and not i["alive"], what="確定の処理の終わり")
+        self.assertFalse(info["last_conclude"]["ok"])
+        self.assertIn("書き換えられていません", info["last_conclude"]["detail"])
+        entry = self.concludes(name)[-1]
+        self.assertFalse(entry["ok"])
+        self.assertNotIn("commit", entry)
+        subjects = self.subjects(name)
+        self.assertFalse(any("確定（サイクル" in x for x in subjects))
+        self.assertIn("確定の記録", subjects[-1])  # 失敗の記録だけをコミットする
+        self.assertIn("前回の確定: ", self.cli("status", name).stdout)
+        self.assertIn("に失敗しました", self.cli("status", name).stdout)
+        self.assertIn("までの確定に失敗しました", self.cli("digest", name, "--peek").stdout)
+
+    def test_refusals_and_a_plain_stop_cancels_the_reservation(self):
+        # 研究中の予約は、すぐに止める Stop で取り消す
+        name = self.start("c1", worker={"duration_s": 30})
+        self.wait_worker_running(name)
+        self.assertEqual(self.cli("conclude", name).returncode, 0)
+        r = self.stop(name)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("確定の予約（確定版の作成）は取り消します", r.stdout)
+        info = self.status(name)
+        self.assertFalse(info["conclude_requested"])
+        self.assertIsNone(info["last_conclude"])
+        stop_event = [e for e in self.journal(name) if e.get("event") == "stop"][-1]
+        self.assertTrue(stop_event["conclude_dropped"])
+        self.assertIn("確定の予約がありましたが、すぐに止めたので確定していません", Path(info["last_report_path"]).read_text())
+
+        # Controller が落ちているときは、先に resume
+        name = self.start("c2", worker={"duration_s": 30})
+        info = self.wait_worker_running(name)
+        os.kill(info["loop_pid"], signal.SIGKILL)
+        self.wait_for(name, lambda i: i["crashed"], what="落ちたことの検出")
+        r = self.cli("conclude", name)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"`research-auto resume {name}` で再開してから", r.stderr)
+        self.assertFalse(self.status(name)["conclude_requested"])
+
+        # 停止を確認できていないときは、先に finalize
+        name = self.start("c3", worker={"duration_s": 4, "ignore_interrupt": True}, stop_grace_s=0.8)
+        self.wait_worker_running(name)
+        self.assertNotEqual(self.stop(name).returncode, 0)
+        self.assertEqual(self.status(name)["status"], "stop_unconfirmed")
+        r = self.cli("conclude", name)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("finalize", r.stderr)
+        self.wait_mock_workers_finished(name)

@@ -4,6 +4,8 @@
   session.json     セッションの基本情報（Resume でブランチだけから状態を戻すため）
   journal.jsonl    サイクルとイベントの記録（追記のみ）
   reports/         停止時のまとめ
+  STATUS.md        研究の状況（設定 status_file の既定。Manager が毎サイクル書き換える）
+  CONCLUSIONS.md   この研究の確定版（設定 conclusions_file の既定。利用者が確定を頼んだときに Manager が書く）
 
 研究ごとにフォルダを分けるのは、研究ブランチを main にマージした後も、記録が混ざらないようにするため
 （次に main から始めた研究が、前の研究の journal を自分の経過として読まないように。2 つの研究を順に
@@ -19,11 +21,11 @@ import os
 from pathlib import Path
 from typing import Any
 
+from .config import LOG_DIR, LOG_ITEMS
 from .gitops import commit_paths, move_path
 from .util import now_iso, read_json, write_json_atomic
 
-LOG_DIR = "research-log"
-LEGACY_ITEMS = ("objective.md", "session.json", "journal.jsonl", "reports")
+LEGACY_ITEMS = LOG_ITEMS
 
 
 def log_rel(name: str) -> str:

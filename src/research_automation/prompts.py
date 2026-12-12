@@ -182,7 +182,7 @@ def format_history(entries: list[dict[str, Any]], limit: int, journal: str = "re
     for c in cycles:
         if c.get("evaluation_of_previous"):
             evaluations[int(c["cycle"]) - 1] = c["evaluation_of_previous"]
-    shown = [e for e in entries if e.get("type") == "cycle" or e.get("event") in ("stop", "recovered")]
+    shown = [e for e in entries if e.get("type") in ("cycle", "conclude") or e.get("event") in ("stop", "recovered")]
     lines: list[str] = []
     if len(shown) > limit:
         lines.append(f"（それより前に {len(shown) - limit} 件あります。詳しくは {journal}）")
@@ -206,6 +206,11 @@ def format_history(entries: list[dict[str, Any]], limit: int, journal: str = "re
             if task:
                 line += f"。中断したタスク: サイクル {task.get('cycle')}「{clip(task.get('title'), 80)}」"
             lines.append(line)
+        elif e.get("type") == "conclude":
+            if e.get("ok"):
+                lines.append(f"- ここでサイクル {e.get('cycle')} までを確定版（`{e.get('conclusions_path')}`）にまとめました（利用者の指示）")
+            else:
+                lines.append(f"- サイクル {e.get('cycle')} までの確定に失敗しました（{clip(e.get('detail'), 120)}）")
         elif e.get("event") == "recovered":
             lines.append(f"- Controller が落ちていた間に終わったタスクを取り込みました: {clip(e.get('report'), 300)}")
     return "\n".join(lines)

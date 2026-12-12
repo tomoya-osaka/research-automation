@@ -7,12 +7,19 @@
   4. 変更と journal をコミットし、状態を保存する
 Manager が研究の終了を提案しても止めない。止まるのは利用者の Stop と異常のときだけ。
 
-研究の状況のファイル（settings.status_file、既定は RESEARCH_STATUS.md）:
-  研究の引き継ぎの中心。Manager は 2 で、評価を書く前にこのファイルを直接書き換える（書き換えてよいのはこれだけ）。
+研究の状況のファイル（settings.status_file、既定は research-log/<名前>/STATUS.md）:
+  研究の引き継ぎの中心。研究ごとに 1 つ。Manager は 2 で、評価を書く前にこのファイルを直接書き換える（書き換えてよいのはこれだけ）。
   research-auto は Manager のターンの後、このファイルだけを別のコミットにする（「研究の状況を更新」）。
   Worker はこのファイルを書き換えない。書き換えていたら、サイクルのコミットの前に Manager の版（HEAD）に戻す。
-  確定版のファイル（settings.frozen_files、既定は RESEARCH_SUMMARY.md）は、誰が書き換えても、コミットの前に HEAD に戻す。
-  戻したファイルと、Manager が状況のファイル以外に変えたファイルは、journal のサイクルの記録に残す（digest に出る）。
+  確定版のファイル（settings.frozen_files、既定は RESEARCH_SUMMARY.md と research-log/*/CONCLUSIONS.md）は、
+  誰が書き換えても、コミットの前に HEAD に戻す。この研究の確定版（settings.conclusions_file）は、確定の外で
+  作られていたら消す。戻したファイルと、Manager が状況のファイル以外に変えたファイルは、journal に残す（digest に出る）。
+
+確定（research-auto conclude、stop --conclude）:
+  サイクルの切れ目（コミットの後、次の Manager の判断の前）で、Manager に conclude.md を送り、この研究の確定版を
+  書かせ、研究の状況のファイルを整理させる。research-auto はこの 2 つのファイルだけをコミットし（「確定（サイクル N まで）」）、
+  journal に type "conclude" の記録を足す。予約（conclude.request）なら研究を続け、stop --conclude なら止める。
+  止まっているセッションでは、確定だけをするジョブ（_conclude）を起動し、セッションは止まったままにする。
 
 停止:
   Stop の指示には 3 種類ある（state.STOP_MODES）。now は実行中のタスクにすぐ割り込む。after_task は
@@ -39,21 +46,26 @@ import os
 import signal
 import time
 from datetime import datetime
-from pathlib import Path
+from fnmatch import fnmatchcase
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .agents import Agent, AgentError, TurnState, TurnStatus
-from .config import Settings
+from .config import LEGACY_STATUS_FILE, LOG_DIR, Settings
 from .gitops import (
     GitError,
     SafetyInputs,
+    changed_files,
+    changed_from_head,
+    commit_files,
+    commit_paths,
     commit_staged,
     diff_stat,
-    changed_from_head,
-    commit_paths,
     has_changes,
+    head_files,
+    last_commit_date,
     log_oneline,
-    porcelain_path,
+    remove_new_file,
     restore_from_head,
     safety_problems,
     show_stat,
@@ -67,6 +79,7 @@ from .state import (
     FAILED,
     RUNNING,
     STOP_AFTER_TASK,
+    STOP_CONCLUDE,
     STOP_NOW,
     STOP_SUMMARY,
     STOP_UNCONFIRMED,
@@ -94,7 +107,11 @@ STOP_REASON = {
     STOP_NOW: "利用者の Stop 指示",
     STOP_AFTER_TASK: "利用者の Stop 指示（今のタスクが終わってから）",
     STOP_SUMMARY: "利用者の Stop 指示（成果のまとめを書いてから）",
+    STOP_CONCLUDE: "利用者の Stop 指示（確定版を書いてから）",
 }
+
+# 確定の Manager のターンの題名（status と停止時のまとめに出る）
+CONCLUDE_TITLE = "確定版の作成"
 
 
 class StopUnconfirmed(Exception):
@@ -122,6 +139,9 @@ class Controller:
         self.wt = Path(state.worktree_path)
         self.repo = Path(state.repo_path)
         self.rlog = ResearchLog(self.wt, state.name)
+        # 研究の状況のファイルと、この研究の確定版（Worktree からの相対パス。設定の {name} を置き換えたもの）
+        self.status_rel = settings.status_path(state.name)
+        self.conclusions_rel = settings.conclusions_path(state.name)
         self._signalled = False
         # Git の安全確認に引っかかってコミットできなかった記録（まとめにだけ載せる）
         self._uncommitted: list[dict[str, Any]] = []
@@ -182,34 +202,92 @@ class Controller:
         self.state.attention = None
         self.save()
 
+    def _check_safety(self) -> None:
+        problems = self._safety()
+        if problems:
+            raise AbnormalStop("Git の安全確認に引っかかりました: " + " / ".join(problems))
+
     # --- 研究の状況のファイルと確定版 ------------------------------------------------
 
-    def _frozen(self) -> list[str]:
-        """Worktree にある確定版のファイル。"""
-        return [f for f in self.s.frozen_files if (self.wt / f).exists() or changed_from_head(self.wt, f)]
+    def _frozen_matches(self) -> list[str]:
+        """frozen_files のパターンに当たるファイル（HEAD にあるものと、Worktree で変わったもの）。研究の状況のファイルは除く。"""
+        patterns = self.s.frozen_files
+        if not patterns:
+            return []
+        try:
+            candidates = set(head_files(self.wt)) | changed_files(self.wt)
+        except GitError as e:
+            self.log.warning("確定版のファイルを調べられませんでした: %s", e)
+            return []
+        return sorted(p for p in candidates if p != self.status_rel and any(fnmatchcase(p, pat) for pat in patterns))
+
+    def _confirmed_files(self) -> list[str]:
+        """Worktree にある確定版のファイル（この研究の確定版を除く）。"""
+        return [p for p in self._frozen_matches() if p != self.conclusions_rel and (self.wt / p).is_file()]
+
+    def _own_conclusions_exists(self) -> bool:
+        return bool(self.conclusions_rel) and (self.wt / self.conclusions_rel).is_file()
+
+    def _dated(self, path: str) -> str:
+        """`パス`（最後にコミットした日）。"""
+        try:
+            date = last_commit_date(self.wt, path)
+        except GitError:
+            date = None
+        return f"`{path}`（{'最後のコミット ' + date if date else 'コミットの日付は不明'}）"
 
     def _read_status(self) -> str | None:
-        if not self.s.status_file:
+        if not self.status_rel:
             return None
-        path = self.wt / self.s.status_file
+        path = self.wt / self.status_rel
         try:
             return path.read_text(encoding="utf-8") if path.is_file() else None
         except OSError:
             return None
 
     def _edit_rule(self) -> str:
-        if not self.s.status_file:
+        if not self.status_rel:
             return "Worktree のファイルは読んでかまいませんが、書き換えないでください。作業は Worker が行います。"
         return (
-            f"Worktree のファイルは読んでかまいませんが、書き換えてよいのは研究の状況のファイル（`{self.s.status_file}`）だけです。"
+            f"Worktree のファイルは読んでかまいませんが、書き換えてよいのは研究の状況のファイル（`{self.status_rel}`）だけです。"
             "ほかの作業は Worker が行います。"
         )
 
-    def _status_section(self) -> str:
-        """Manager への指示に入れる「研究の状況のファイル」の節。"""
-        f = self.s.status_file
-        if not f:
+    def _confirmed_section(self) -> str:
+        """Manager への指示に入れる「確定版の一覧」。中身は長いので載せず、パスと日付だけにする。"""
+        own = self._own_conclusions_exists()
+        others = self._confirmed_files()
+        if not own and not others:
             return ""
+        lines = [
+            "",
+            "## 確定版の一覧",
+            "",
+            "確定した研究のまとめです。長いので、中身はここに載せていません。パスのファイルを開いて読んでください。",
+            "",
+        ]
+        if own:
+            lines.append(
+                f"- {self._dated(self.conclusions_rel)}: この研究の確定版です。次のタスクを決める前に、必ず読んでください。"
+                "利用者が確定を頼んだときにだけ書くファイルなので、普段のサイクルでは書き換えないでください。"
+            )
+        lines += [f"- {self._dated(p)}" for p in others]
+        if others:
+            where = f"`{self.status_rel}` の「否定されたこと、条件つきになったこと」" if self.status_rel else "評価（evaluation）"
+            lines += [
+                "",
+                "ほかの確定版は、必要に応じて読み、研究の土台にしてください。"
+                "書き換えないでください（書き換えても research-auto が元に戻します）。"
+                f"新しい結果が確定版と食い違ったら、{where}に、どの確定版（パス）のどの節と食い違うかを書いてください。",
+            ]
+        return "\n".join(lines) + "\n"
+
+    def _status_section(self) -> str:
+        """Manager への指示に入れる「確定版の一覧」と「研究の状況のファイル」の節。"""
+        confirmed = self._confirmed_section()
+        f = self.status_rel
+        if not f:
+            return confirmed
         content = self._read_status()
         if content is None or not content.strip():
             body = "（まだありません。上の決まりに沿って作ってください）"
@@ -217,12 +295,12 @@ class Controller:
             body = clip(content, self.s.status_max_chars) + f"\n\n（長いので、ここで切りました。続きは `{f}` を読んでください）"
         else:
             body = content.strip()
-        frozen = self._frozen()
+        c = self.conclusions_rel
         lines = [
             "",
             f"## 研究の状況のファイル（`{f}`）",
             "",
-            "研究の引き継ぎの中心になるファイルです。Manager のチャットが新しくなっても、次の Manager はこのファイルを読んで続きを考えます。"
+            "この研究の引き継ぎの中心になるファイルです。Manager のチャットが新しくなっても、次の Manager はこのファイルを読んで続きを考えます。"
             "利用者も、このファイルで研究の今の状況を知ります。",
             "",
             f"- 直前の Worker の作業を評価したら、JSON を書く前に、Worktree の `{f}` を直接書き換えて、今の研究の状況に合わせてください。"
@@ -241,53 +319,73 @@ class Controller:
             f"- 冒頭に、最終更新の日時と「Manager（{self.state.name}、サイクル N）」を書いてください。",
             "- 数値は、根拠のファイルに書かれているとおりに書き、パスを添えてください。推測で補ったり、丸め方を変えたりしないでください。",
             "- 項目を消してよいのは、新しい結果で置き換えたことが確かめられたときだけです。否定された主張は消さずに、「否定されたこと、条件つきになったこと」に移してください。",
+        ]
+        if c:
+            lines += [
+                f"- この研究の確定版（`{c}`）に移した内容は、このファイルには 1 行とパスだけを残してください"
+                f"（例:「確定版の 3 節を参照（`{c}`）」）。このファイルに書くのは、まだ確定していないことと次の計画です。",
+                f"- この研究の確定版（`{c}`）は、利用者が確定を頼んだときにだけ書きます。普段のサイクルでは、作ったり書き換えたりしないでください"
+                "（research-auto が元に戻します）。",
+            ]
+        lines += [
             "- 長くなりすぎたら（目安は 3 万字）、細かい経過は journal や実験の README に任せ、要点とパスに絞ってください。",
             f"- このファイルがないか、この研究ブランチでの進みが入っていなければ、研究目的、これまでの経過、journal（`{self.rlog.rel}/journal.jsonl`）、成果物から書き足してください。",
         ]
-        if frozen:
-            names = "、".join(f"`{x}`" for x in frozen)
+        if f != LEGACY_STATUS_FILE and (self.wt / LEGACY_STATUS_FILE).is_file():
             lines.append(
-                f"- 確定版のファイル（{names}）は、確定した研究のまとめです。読んで土台にし、書き換えないでください（書き換えても research-auto が元に戻します）。"
-                f"確定版と食い違う結果が出たら、`{f}` の「否定されたこと、条件つきになったこと」に、確定版のどの節と食い違うかを書いてください。"
+                f"- 一番上の `{LEGACY_STATUS_FILE}` は、研究ごとにファイルを分ける前の、研究の状況のファイルです。"
+                "このファイルを作るときの材料にしてかまいませんが、書き換えないでください。"
             )
         lines += ["", "### 今の中身", "", body]
-        return "\n".join(lines) + "\n"
+        return confirmed + "\n".join(lines) + "\n"
 
     def _file_rules(self) -> str:
         """Worker への指示の「守ること」に入れる、書き換えてはいけないファイル。"""
-        lines = [f"- `{self.rlog.rel.split('/')[0]}/` の中のファイルは書き換えないでください。"]
-        if self.s.status_file:
+        lines = [f"- `{LOG_DIR}/` の中のファイルは書き換えないでください。"]
+        if self.status_rel:
             lines.append(
-                f"- 研究の状況のファイル（`{self.s.status_file}`）は Manager が書くファイルです。"
+                f"- 研究の状況のファイル（`{self.status_rel}`）は Manager が書くファイルです。"
                 "研究のこれまでの状況が分かるので読んでかまいませんが、書き換えないでください。"
             )
-        frozen = self._frozen()
-        if frozen:
-            names = "、".join(f"`{x}`" for x in frozen)
-            lines.append(f"- 確定版のファイル（{names}）は書き換えないでください（書き換えても元に戻されます）。")
+        others = self._confirmed_files()
+        if others:
+            names = "、".join(f"`{x}`" for x in others)
+            lines.append(f"- 確定版のファイル（{names}）は、確定した研究のまとめです。読んでかまいませんが、書き換えないでください（書き換えても元に戻されます）。")
+        if self.conclusions_rel:
+            what = "読んでかまいませんが、書き換えないでください" if self._own_conclusions_exists() else "作らないでください"
+            lines.append(
+                f"- この研究の確定版（`{self.conclusions_rel}`）は、利用者に頼まれたときに Manager だけが書くファイルです。"
+                f"{what}（research-auto が元に戻します）。"
+            )
         return "\n".join(lines)
 
     def _reading_extra(self) -> str:
+        """まとめ（summary.md）の「読むもの」に足す、研究の状況と確定版。"""
         lines = []
-        if self.s.status_file and (self.wt / self.s.status_file).exists():
-            lines.append(f"- `{self.s.status_file}`: 研究の状況（Manager が毎サイクル書き換えているもの）")
-        for x in self._frozen():
-            lines.append(f"- `{x}`: 確定版のまとめ（この研究より前に確定した成果）")
+        if self.status_rel and (self.wt / self.status_rel).exists():
+            lines.append(f"- `{self.status_rel}`: 研究の状況（Manager が毎サイクル書き換えているもの）")
+        if self._own_conclusions_exists():
+            lines.append(f"- `{self.conclusions_rel}`: この研究の確定版（利用者に頼まれて Manager が書いたもの）。必ず読んでください")
+        for x in self._confirmed_files():
+            lines.append(f"- `{x}`: 確定版のまとめ（ほかの研究や、この研究より前に確定した成果）。必要に応じて読んでください")
         return "".join(line + "\n" for line in lines)
 
     def _status_path(self) -> str | None:
-        f = self.s.status_file
+        f = self.status_rel
         return str(self.wt / f) if f and (self.wt / f).is_file() else None
+
+    def _conclusions_path(self) -> str | None:
+        return str(self.wt / self.conclusions_rel) if self._own_conclusions_exists() else None
 
     def _changed_paths(self) -> set[str]:
         try:
-            return {porcelain_path(line) for line in status_lines(self.wt)}
+            return changed_files(self.wt)
         except GitError:
             return set()
 
     def _after_manager(self, cycle: int, entry: dict[str, Any], before: set[str]) -> None:
         """Manager のターンの後: 研究の状況のファイルの変更だけをコミットし、ほかに変えたファイルを記録する。"""
-        f = self.s.status_file
+        f = self.status_rel
         if not f:
             return
         others = sorted(p for p in self._changed_paths() - before if p != f)
@@ -300,9 +398,7 @@ class Controller:
                 return
         except GitError:
             return
-        problems = self._safety()
-        if problems:
-            raise AbnormalStop("Git の安全確認に引っかかりました: " + " / ".join(problems))
+        self._check_safety()
         try:
             sha = commit_paths(self.wt, f"[research-auto] {self.state.name} サイクル {cycle}: 研究の状況を更新", [f])
         except GitError as e:
@@ -311,20 +407,36 @@ class Controller:
         if sha:
             self.log.info("サイクル %d: Manager が研究の状況のファイルを更新しました（コミット %s）", cycle, sha[:10])
 
-    def _guard_files(self) -> list[str]:
-        """確定版のファイルと研究の状況のファイルが HEAD から書き換えられていたら、HEAD に戻す。戻したものを返す。
+    def _guard_files(self, conclude: bool = False) -> list[str]:
+        """書き換えてはいけないファイルが HEAD から書き換えられていたら、HEAD に戻す。戻したもの（消したもの）を返す。
 
-        研究の状況のファイルは、Manager の変更を Manager のターンの後にコミットしているので、
-        ここで HEAD と違えば、Manager のターンの外（Worker など）で書き換えられたもの。
+        - 確定版のファイル（frozen_files のパターンに当たるもの）: HEAD に戻す。HEAD にない新しいファイルは消さない。
+        - 研究の状況のファイル: Manager の変更は Manager のターンの後にコミットしているので、ここで HEAD と違えば、
+          Manager のターンの外（Worker など）で書き換えられたもの。HEAD に戻す。
+        - この研究の確定版: 確定の外で書き換えられていたら HEAD に戻し、HEAD になければ消す。
+
+        conclude=True（確定のターンの後）では、この研究の確定版と研究の状況のファイルには触れない（それだけをコミットする）。
         """
+        own = self.conclusions_rel
+        targets = [p for p in self._frozen_matches() if not (conclude and p == own)]
+        if not conclude:
+            if own and own not in targets:
+                targets.append(own)
+            if self.status_rel:
+                targets.append(self.status_rel)
         restored = []
-        guarded = list(self.s.frozen_files) + ([self.s.status_file] if self.s.status_file else [])
-        for f in guarded:
+        for f in targets:
             try:
                 if restore_from_head(self.wt, f):
                     restored.append(f)
             except GitError as e:
                 self.log.warning("%s を元に戻せませんでした: %s", f, e)
+        if own and not conclude:
+            try:
+                if remove_new_file(self.wt, own):
+                    restored.append(own)
+            except (GitError, OSError) as e:
+                self.log.warning("%s を消せませんでした: %s", own, e)
         if restored:
             self.log.warning("書き換えてはいけないファイルが書き換えられていたので、元に戻しました: %s", ", ".join(restored))
         return restored
@@ -337,6 +449,8 @@ class Controller:
         st.pid = os.getpid()
         st.attention = None
         st.summary_path = None
+        if not (st.current_task or {}).get("conclude"):
+            st.concluding = None
         self.save()
         self.log.info("研究ループを始めます（セッション %s、サイクル %d から）", st.name, st.cycle + 1)
         try:
@@ -344,6 +458,18 @@ class Controller:
                 self._adopt_task()
             while True:
                 mode = self.stop_mode()
+                if mode == STOP_NOW:
+                    raise StopRequested(mode)
+                if mode == STOP_CONCLUDE or self.store.conclude_requested():
+                    # 確定（サイクルの切れ目。前のサイクルはコミット済み、次の Manager の判断の前）
+                    self._check_disk()
+                    self._check_safety()
+                    self._conclude_step("stop" if mode == STOP_CONCLUDE else "reserved")
+                    after = self.stop_mode()
+                    if mode == STOP_CONCLUDE or after in (STOP_CONCLUDE, STOP_NOW):
+                        # 確定の途中で stop --conclude が来ても、確定は 1 回だけにする
+                        raise StopRequested(after or STOP_CONCLUDE)
+                    continue
                 if mode == STOP_SUMMARY:
                     self._summary_cycle()
                     raise StopRequested(STOP_SUMMARY)
@@ -496,6 +622,179 @@ class Controller:
         # この後すぐ止めるので、失敗しても続けての失敗には数えない
         self._commit_cycle(entry, title, report, has_task=False, count_failure=False)
 
+    # --- 確定 ------------------------------------------------------------------
+
+    def _conclude_prompt(self, cycle: int) -> str:
+        st = self.state
+        conc = self.conclusions_rel
+        exists = self._own_conclusions_exists()
+        entries = self.rlog.entries()
+        return render(
+            "conclude.md",
+            header=header(st.name, cycle, "manager", "conclude"),
+            cycle=cycle,
+            name=st.name,
+            now=now_iso()[:16].replace("T", " "),
+            worktree=self.wt,
+            branch=st.branch,
+            log_dir=self.rlog.rel,
+            conclusions_path=conc,
+            conclusions_name=PurePosixPath(conc).name,
+            conclusions_state="前に確定した内容があります。消さずに更新してください" if exists else "まだありません。新しく作ってください",
+            status_path=self.status_rel,
+            others="\n".join(f"- {self._dated(p)}" for p in self._confirmed_files()) or "（ありません）",
+            objective=self.rlog.objective().strip() or "（なし）",
+            history=format_history(entries, 50, f"{self.rlog.rel}/journal.jsonl"),
+            directions=format_directions(entries, set()),
+        )
+
+    def _conclude_step(self, via: str) -> bool:
+        """Manager に確定版を書かせ、確定版と研究の状況のファイルだけをコミットする。確定できたら True。
+
+        via は "reserved"（conclude の予約）、"stop"（stop --conclude）、"stopped"（止まっているセッションの conclude）。
+        """
+        st = self.state
+        cycle = st.cycle
+        token = (st.concluding or {}).get("requested_at") if via == "stopped" else self.store.conclude_token()
+        if not self.conclusions_rel:
+            self.log.warning("設定の conclusions_file が空なので、確定の指示は取り消します")
+            st.concluding = None
+            self.save()
+            self.store.clear_conclude(token)
+            return False
+        started = now_iso()
+        st.concluding = {"requested_at": token, "started_at": started, "cycle": cycle, "via": via}
+        self.save()
+        before = sorted(self._changed_paths())
+        prompt = self._conclude_prompt(cycle)
+        self.log.info("サイクル %d までの確定版を、Manager に書かせます（%s）", cycle, self.conclusions_rel)
+        extra = {"conclude": True, "via": via, "token": token, "conclude_before": before, "cycle_started_at": started}
+        result, reply = self._run_turn("manager", cycle, CONCLUDE_TITLE, prompt, self.s.manager_timeout_s, extra)
+        return self._conclude_finish({"cycle": cycle, **extra}, result, reply)
+
+    def _conclude_finish(self, task: dict[str, Any], result: str, reply: str, reason: str = "") -> bool:
+        """確定のターンの後: 確定版と研究の状況のファイルだけをコミットし、journal に記録する。確定できたら True。
+
+        確定版が書き換えられていなければ失敗として記録し、コミットしない（2 つのファイルの書きかけは元に戻す）。
+        Manager がほかに変えたファイルは記録するだけで、戻さない（確定版のファイルは元に戻す）。
+        """
+        st = self.state
+        cycle = int(task.get("cycle", st.cycle))
+        conc, status = self.conclusions_rel, self.status_rel
+        entry: dict[str, Any] = {
+            "type": "conclude",
+            "cycle": cycle,
+            "via": task.get("via"),
+            "started_at": task.get("cycle_started_at") or task.get("started_at"),
+            "result": result,
+            "conclusions_path": conc,
+            "status_path": status,
+        }
+        before = set(task.get("conclude_before") or [])
+        others = sorted(p for p in self._changed_paths() - before if p not in (conc, status))
+        restored: list[str] = []
+        sha = None
+        detail = reason
+        problems = self._safety()
+        if problems:
+            detail = "Git の安全確認に引っかかったので、コミットしていません: " + " / ".join(problems)
+        else:
+            restored = self._guard_files(conclude=True)
+            try:
+                changed = changed_from_head(self.wt, conc)
+            except GitError:
+                changed = False
+            if not detail and result != "done":
+                detail = f"Manager のターンが{RESULT_JA.get(result, result)}: {clip(reply, 300)}"
+            if not detail and not changed:
+                detail = f"確定版のファイル（{conc}）が書き換えられていません"
+            if not detail:
+                try:
+                    sha = commit_paths(self.wt, f"[research-auto] {st.name}: 確定（サイクル {cycle} まで）", [p for p in (conc, status) if p])
+                except GitError as e:
+                    detail = f"確定版のコミットに失敗しました: {e}"
+                if sha is None and not detail:
+                    detail = "コミットする変更がありませんでした"
+            if sha is None:
+                # 確定できなかったので、確定版と研究の状況のファイルの書きかけを元に戻す
+                restored += [p for p in self._guard_files() if p not in restored]
+        entry.update(ok=sha is not None, ended_at=now_iso(), report=clip_tail(reply, 20000))
+        if sha:
+            entry["commit"] = sha
+            try:
+                entry["changed_files"] = commit_files(self.wt, sha)
+            except GitError:
+                entry["changed_files"] = [conc]
+        if detail:
+            entry["detail"] = detail
+        if restored:
+            entry["restored_files"] = restored
+        others = [p for p in others if p not in restored]
+        if others:
+            entry["manager_other_changes"] = others
+            self.log.warning("確定のターンで、Manager が確定版と研究の状況のファイル以外を変えました: %s", ", ".join(others))
+        self.rlog.append(entry)
+        if not problems:
+            try:
+                commit_paths(self.wt, f"[research-auto] {st.name}: 確定の記録（サイクル {cycle} まで）", [f"{self.rlog.rel}/journal.jsonl"])
+            except GitError as e:
+                self.log.warning("確定の記録をコミットできませんでした（次のコミットに入ります）: %s", e)
+        st.concluding = None
+        st.last_conclude = {
+            "at": entry["ended_at"],
+            "cycle": cycle,
+            "ok": sha is not None,
+            "path": str(self.wt / conc),
+            "commit": sha,
+            "detail": detail or None,
+            "requested_at": task.get("token"),
+        }
+        self.save()
+        self.store.clear_conclude(task.get("token"))
+        if sha:
+            self.log.info("サイクル %d までを確定しました（%s、コミット %s）", cycle, conc, sha[:10])
+        else:
+            self.log.warning("サイクル %d までの確定に失敗しました: %s", cycle, detail)
+        return sha is not None
+
+    def run_conclude_only(self) -> bool:
+        """止まっているセッションで、確定だけをする（research-auto conclude のジョブ）。セッションは止まったまま。"""
+        st = self.state
+        self.log.info("止まっているセッション %s の確定版を書きます（サイクル %d まで）", st.name, st.cycle)
+        try:
+            self._check_disk()
+            return self._conclude_step("stopped")
+        except StopRequested:
+            return self._conclude_aborted("止める指示（シグナル）を受けたので、途中でやめました")
+        except (AbnormalStop, StopUnconfirmed) as e:
+            return self._conclude_aborted(str(e))
+        except Exception as e:  # noqa: BLE001
+            self.log.exception("確定の処理で想定外のエラーが起きました")
+            return self._conclude_aborted(f"想定外のエラー: {type(e).__name__}: {e}")
+
+    def _conclude_aborted(self, reason: str) -> bool:
+        """止まっているセッションの確定が途中で終わったとき。Manager のターンを止めたことを確かめてから記録する。"""
+        st = self.state
+        task = st.current_task
+        if task:
+            if not self._interrupt_and_confirm(task):
+                st.last_error = (
+                    f"確定の Manager のターンが止まったことを確認できていません（{reason}）。"
+                    "Orca でチャットを確かめてから、もう一度 conclude か resume を実行してください"
+                )
+                st.last_conclude = {
+                    "at": now_iso(), "cycle": st.cycle, "ok": False, "detail": st.last_error,
+                    "requested_at": (st.concluding or {}).get("requested_at"),
+                }
+                self.save()
+                self.log.error("%s", st.last_error)
+                return False
+            reply = self._safe_reply(self.agents[task["role"]], task["turn_id"])
+            self._clear_task()
+            return self._conclude_finish(task, "failed", reply, reason=reason)
+        token = (st.concluding or {}).get("requested_at")
+        return self._conclude_finish({"cycle": st.cycle, "via": "stopped", "token": token}, "failed", "", reason=reason)
+
     def _adopt_task(self) -> None:
         """前の Controller が落ちたときに実行中だったタスクを引き継ぎ、終わるのを待つ。"""
         st = self.state
@@ -506,6 +805,10 @@ class Controller:
         self.log.info("サイクル %d の %s「%s」を引き継いで、終わるのを待ちます", cycle, ROLE_JA[role], clip(task.get("title"), 60))
         timeout = self.s.task_timeout_s if role == "worker" else self.s.manager_timeout_s
         result, reply = self._await_turn(role, cycle, timeout)
+        if task.get("conclude"):
+            # 確定のターン: 終わった返答を取り込み、確定版と研究の状況のファイルをコミットする
+            self._conclude_finish(task, result, reply)
+            return
         if role != "worker" or not task.get("task"):
             self.log.info("引き継いだ %s のターンが終わりました（%s）。次のタスクは決め直します", ROLE_JA[role], RESULT_JA.get(result, result))
             return
@@ -820,9 +1123,12 @@ class Controller:
             interrupted["partial_report"] = clip_tail(partial, 8000)
         problems = self._safety()
         filename = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{'stopped' if kind == 'user' and not problems else 'failed'}.md"
+        # 確定の予約が残っていれば、すぐに止めたので確定していない
+        conclude_dropped = self.store.conclude_requested()
+        st.concluding = None
         common = dict(
             state=st, objective=self.rlog.objective(), interrupted=interrupted, generated_at=now_iso(), summary_path=st.summary_path,
-            status_path=self._status_path(),
+            status_path=self._status_path(), conclusions_path=self._conclusions_path(), conclude_dropped=conclude_dropped,
         )
         if problems:
             kind = "abnormal"
@@ -843,6 +1149,8 @@ class Controller:
                 event = {"type": "event", "event": "stop", "kind": kind, "reason": reason, "wip_commit": wip}
                 if restored:
                     event["restored_files"] = restored
+                if conclude_dropped:
+                    event["conclude_dropped"] = True
                 if interrupted:
                     event["interrupted_task"] = {k: interrupted[k] for k in ("role", "cycle", "title", "started_at")}
                     event["partial_report"] = interrupted["partial_report"]
@@ -876,6 +1184,7 @@ class Controller:
             st.last_error = reason
         self.save()
         self.store.clear_stop()
+        self.store.clear_conclude()
         self.store.unconfirmed_note_path.unlink(missing_ok=True)
         self.log.info("止まりました（%s）。まとめ: %s", "正常停止" if kind == "user" else "異常停止", path)
 
@@ -887,6 +1196,7 @@ class Controller:
         返す値:
           "none"         実行中のタスクはなかった
           "ingested"     タスクは終わっていたので、サイクルとして取り込んだ
+          "concluded"    確定のターンが終わっていたので、取り込んだ（確定版をコミットしたか、失敗として記録した）
           "adopt"        タスクはまだ終わっていない（実行中、人の操作待ち、利用上限）。次のループで引き継いで待つ
           "unconfirmed"  状態を確かめられない。stop_unconfirmed にした
         """
@@ -910,6 +1220,11 @@ class Controller:
             st.stop_reason = f"Controller が落ちていた間のタスクの状態を確かめられません（{ts.detail or ts.status.value}）"
             self._mark_unconfirmed()
             return "unconfirmed"
+        if task.get("conclude"):
+            reply = self._safe_reply(agent, task["turn_id"])
+            st.current_task = None
+            self._conclude_finish(task, "done" if ts.status == TurnStatus.DONE else "failed", reply)
+            return "concluded"
         if task["role"] == "worker" and task.get("task"):
             reply = self._safe_reply(agent, task["turn_id"])
             cycle = int(task["cycle"])

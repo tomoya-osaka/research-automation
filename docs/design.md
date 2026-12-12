@@ -36,7 +36,7 @@ Orca のターミナルの外で動くプログラムから、エージェント
 
 ```
 src/research_automation/
-  cli.py            start / stop / status / resume / finalize / direct と、バックグラウンドの起動、Worktree の準備
+  cli.py            start / stop / status / resume / finalize / direct / digest / conclude と、バックグラウンドの起動（研究ループ、確定のジョブ）、Worktree の準備
   launchd.py        研究ループを launchd のジョブとして起動する（macOS）
   controller.py     研究ループ、停止、後処理、落ちた後の取り込み
   config.py         設定（TOML）。文字列の ${NAME} を環境変数と .env の値に置き換える
@@ -44,7 +44,7 @@ src/research_automation/
   state.py          実行時の状態（state.json、原子的に書き換える）
   lock.py           二重起動の防止（flock）
   gitops.py         Git の操作と push の制限（push と merge の関数は持たない）
-  research_log.py   研究ブランチの research-log/<名前>/
+  research_log.py   研究ブランチの research-log/<名前>/（記録、研究の状況のファイル、この研究の確定版）
   prompts.py        指示の組み立てと Manager の返答の解釈
   prompts/*.md      指示の雛形（研究に依存しない）
   report.py         停止時のまとめ（AI を使わず記録から組み立てる）
@@ -74,9 +74,11 @@ class Agent:
 1 サイクル:
 
 1. Stop の指示と Git の安全を確かめる。
-2. Manager に、研究目的、研究の状況のファイル（`RESEARCH_STATUS.md`）の中身、これまでの経過、直前の Worker の報告と変更の概要を渡す。Manager は研究の状況のファイルを書き換え、評価と次のタスクを JSON で返す。読めなければ 1 回だけ書き直させる。research-auto は研究の状況のファイルだけをコミットする（下の 3.7）。
+2. Manager に、研究目的、確定版の一覧（パスと日付だけ）、研究の状況のファイル（`research-log/<名前>/STATUS.md`）の中身、これまでの経過、直前の Worker の報告と変更の概要を渡す。Manager は研究の状況のファイルを書き換え、評価と次のタスクを JSON で返す。読めなければ 1 回だけ書き直させる。research-auto は研究の状況のファイルだけをコミットする（下の 3.7）。
 3. Worker にタスクを渡し、`poll_interval_s` ずつ完了を待つ。その合間に Stop の指示を確かめる。
 4. Git の安全をもう一度確かめ、書き換えてはいけないファイル（確定版と研究の状況）が書き換えられていたら HEAD に戻してから、変更と journal をコミットする。`max_file_size_mb` を超えるファイルはコミットせず記録する。
+
+確定の予約（`research-auto conclude`、`stop --conclude`）があれば、4 の後、次の 1 の Manager の判断の前に、Manager に確定版を書かせる（下の 3.8）。
 
 Manager が研究の終了を提案しても（`"action": "stop"` など）止めず、ログと journal に記録するだけです。
 利用者が `research-auto direct` で伝えた方針は、次に Manager がタスクを決めるときに渡します（下の 3.2）。
@@ -169,17 +171,69 @@ examples/orca-worktree の設定は `min_free_gb = 20`、`warn_free_gb = 40` で
 研究が長くなると、Manager に渡す経過（直近 `history_cycles` 件、評価と報告は 300 字まで）だけでは、前に分かったことや決めたことが見えなくなる。
 チャットの記憶も、会話の圧縮やチャットの作り直しで消える。そこで、研究の状況を 1 つのファイルにまとめ、引き継ぎの中心にする。
 
-- **研究の状況のファイル**（`status_file`、既定 `RESEARCH_STATUS.md`）: Manager が毎サイクル、評価を書く前に直接書き換える（節は 研究の目的 / 今の到達点 / 今の主張と根拠 / 確かめられたこと / 否定されたこと・条件つきになったこと / 決めたこと / 未解決の問いとリスク / 次の計画 / 成果物の場所 / 更新の記録）。
+- **研究の状況のファイル**（`status_file`、既定 `research-log/{name}/STATUS.md`。`{name}` はセッション名に置き換える）: 研究ごとに 1 つ。Manager が毎サイクル、評価を書く前に直接書き換える（節は 研究の目的 / 今の到達点 / 今の主張と根拠 / 確かめられたこと / 否定されたこと・条件つきになったこと / 決めたこと / 未解決の問いとリスク / 次の計画 / 成果物の場所 / 更新の記録）。
   Manager の指示（`manager.md`）の「守ること」は、書き換えてよいのはこのファイルだけ、に変わる。中身は `status_max_chars` まで指示に入れ、超えた分は Manager がファイルを読む。
   research-auto は Manager のターンの後、このファイルの変更だけを `git commit --only` でコミットする。Manager がほかのファイルを変えていたら、journal の `manager_other_changes` に残す（戻しはしない）。
   変更をすぐコミットするので、サイクルの終わりにこのファイルが HEAD と違えば、Manager のターンの外（Worker など）で書き換えられたもの。そのときは HEAD に戻して `restored_files` に残す。
   Stop で Manager を途中で止めたときの書きかけも、成果の確定（WIP コミット）の前に HEAD に戻す。
-- **確定版のファイル**（`frozen_files`、既定 `["RESEARCH_SUMMARY.md"]`）: 確定した研究のまとめ。指示で書き換えを禁じ、サイクルのコミット、落ちた後の取り込み、停止の WIP コミットの前に、HEAD と違えば HEAD に戻す（HEAD にない新しいファイルは消さない）。
-- 研究ブランチを main にマージすると、研究の状況のファイルも同じ場所のまま main に入る。
+  `{name}` のない決まったパス（`RESEARCH_STATUS.md`、`docs/STATUS.md` など）も使える。`research-log/` の中に置くときは `research-log/{name}/` の中だけにする（`objective.md`、`session.json`、`journal.jsonl`、`reports/` は使えない）。
+- **この研究の確定版**（`conclusions_file`、既定 `research-log/{name}/CONCLUSIONS.md`）: 利用者が確定を頼んだとき（3.8）にだけ Manager が書く。
+  普段のサイクルでは、確定の外で書き換えられていたら HEAD に戻し、HEAD になければ消して、`restored_files` に残す（Manager も Worker も作ってはいけない）。
+  確定版に移した内容は、研究の状況のファイルには 1 行とパス（「確定版の 3 節を参照」）だけを残す。研究の状況のファイルに書くのは、まだ確定していないことと次の計画になる。
+- **確定版のファイル**（`frozen_files`、既定 `["RESEARCH_SUMMARY.md", "research-log/*/CONCLUSIONS.md"]`）: 確定した研究のまとめ。パターンを使える（`fnmatch`。Worktree からの相対パスに当てる）。
+  HEAD にあるファイルと、Worktree で変わったファイルのうちパターンに当たるものを、サイクルのコミット、落ちた後の取り込み、停止の WIP コミットの前に、HEAD と違えば HEAD に戻す（HEAD にない新しいファイルは消さない。消すのはこの研究の確定版だけ）。
+  research-auto の記録（`research-log/<名前>/journal.jsonl` など）や研究の状況のファイルに当たるパターンは、設定を読むときに断る。
+- Manager への指示には「確定版の一覧」として、この研究の確定版（あれば先頭に置き、次のタスクを決める前に必ず読むと書く）と、ほかの確定版のパスと最後のコミットの日付（`git log -1 --format=%cs`）だけを載せる。中身は長いので載せない。
+  ほかの確定版は、必要に応じて読んで研究の土台にし、書き換えない。新しい結果が確定版と食い違ったら、研究の状況のファイルの「否定されたこと、条件つきになったこと」に、どの確定版のどの節と食い違うかを書く。
+- Worker への指示（`file_rules`）には、`research-log/` の中、研究の状況のファイル、確定版のファイルを書き換えないこと、この研究の確定版を作らないことを書く。
+- 研究ブランチを main にマージすると、`research-log/<名前>/` の `STATUS.md` と `CONCLUSIONS.md` も main に入る。研究ごとにフォルダが違うので、2 つの研究を順にマージしてもぶつからない。
+  次に main から始めた研究には、マージした研究の `CONCLUSIONS.md` が確定版として見える。
+
+研究の状況のファイルを研究ごとに分けた理由: 前の版は一番上の `RESEARCH_STATUS.md` 1 つを、main から始めたすべての研究が書き換えていた。
+そのため、ファイルが際限なく長くなり（1 つの研究で 5,152 字から 35,123 字になった）、2 つの研究を並べて回すと、マージでぶつかる。
+
+前の版からの移り方:
+
+- 前の版で始めた研究（保存した設定に `conclusions_file` がない）を resume すると（`--config` を付けないとき）、研究の状況のファイルが前の既定（`RESEARCH_STATUS.md`）なら `research-log/<名前>/STATUS.md` に、確定版が前の既定（`["RESEARCH_SUMMARY.md"]`）なら今の既定に切り替える（`config.upgrade_stored`）。止まっている研究の conclude も同じ。利用者が設定で変えていた値は、そのまま使う。
+- 新しい研究の状況のファイルはまだないので、Manager が研究目的、これまでの経過、journal、成果物から作り直す（指示に、ファイルがなければそうするよう書いてある）。一番上に前の `RESEARCH_STATUS.md` があれば、材料にしてよいが書き換えないよう、指示に書く。
+- 前の `RESEARCH_STATUS.md` は消さない。
+- 前の版で起動して動いているループは、確定の予約を知らない（知らない種類の Stop はすぐに止める指示として扱う）。そのため、conclude と stop --conclude は断り、止めてから使うよう伝える。
 
 研究の記録は `research-log/<名前>/` に置く。前の版の `research-log/` 直下の置き方では、研究ブランチを main にマージした後に main から始めた研究が、前の研究の journal を自分の経過として読んでしまい（`init` は journal を消さない）、2 つの研究を順にマージすると記録がぶつかっていた。
 前の版の記録は、resume のときに `migrate_legacy` が `git mv` で移してコミットする。移すまでの間、`status` と `digest` は前の版の場所を読む（`session.json` の名前が一致するときだけ）。
 ブランチだけからの再開（`rebuild_state`）は、新しい場所、前の版の場所の順に `session.json` を探す。start は、起点にすでに `research-log/<名前>/` があれば（同じ名前の研究がマージ済み）断る。
+
+### 3.8 ここまでを確定する（conclude）
+
+利用者が「ここまでを確定して」と頼んだときに、Manager にこの研究の確定版（`conclusions_file`）を書かせ、研究ブランチにコミットする（main には入れない）。
+
+| コマンド | 研究中 | 止まっているとき |
+|---|---|---|
+| `research-auto conclude <名前>` | 予約。今のサイクルが終わってコミットした後、次の Manager の判断の前に確定し、研究を続ける | 確定だけをするジョブを起動して、すぐに戻る。セッションは止まったまま |
+| `research-auto stop <名前> --conclude` | 予約。今のサイクルの後に確定し、正常停止する（`--after-task`、`--summary` とは一緒に使えない） | 何もしない（conclude を案内する） |
+
+- 予約は `~/.research-automation/sessions/<名前>/conclude.request` に置く（stop --conclude は `stop.request` の mode `conclude`）。ループはサイクルの切れ目で確かめる。
+  予約の後に `stop <名前>` を実行すると、すぐに止める指示に変わり、確定の予約は取り消す。`--after-task` か `--summary` の予約と重なったときは、確定してから止める。
+- 確定のステップでは、普段と同じ Manager のチャットに `prompts/conclude.md` を送る（止まっているセッションで、Worktree で起動する設定なら、前のチャットが残っていれば使い、なければ起動する）。Manager への指示:
+  - 確定版を次の節で書くか、更新する。1〜7 節の番号は研究の状況のファイルの 1〜7 節と同じにし、内容を移すときは同じ番号の節に移す（「5 節」「2 節の 6」などの参照が食い違わないように）。
+    1 研究目的（要約） / 2 結論（3〜7 点） / 3 主張と根拠（数値、条件、根拠のファイルのパス） / 4 確かめられたこと / 5 否定されたこと、条件つきになったこと / 6 決めたこと / 7 残った問い（次にやるとよいことを含む） / 8 成果物の場所 / 9 確定の記録（新しいものを上に。前の行は消さない）。冒頭に最終更新の日時と「Manager（<名前>、サイクル N）」。
+  - 記録で確かめられたことだけを確定する。数値は根拠のファイルのとおりに書き、パスを添える。前に確定した項目は消さず、覆ったら 5 節に、いつ、どの結果で覆ったかを書いて移す。
+  - その後、研究の状況のファイルを整理する。確定版に移した内容は 1 行とパスだけにし、確定していないことと次の計画を残す。すべてを確定したら、見出しの行、「この研究は、サイクル N までを確定しました。…」、確定していないこと（なし）、次の計画（なし）だけにする。
+  - 書いてよいのはこの 2 つのファイルだけ。実験、ダウンロード、git の操作はしない。返答は、何を確定したかの短い報告（3〜5 点、JSON なし）。
+- research-auto は、確定版と研究の状況のファイルだけを `git commit --only` でコミットする（「[research-auto] <名前>: 確定（サイクル N まで）」）。
+  その後、journal に `type: "conclude"` の記録（時刻、サイクル、`via`、Manager の報告（ほかの報告と同じく 2 万字まで）、変わったファイル、成功か失敗か、戻したファイル、Manager がほかに変えたファイル）を足し、journal だけを別にコミットする（「確定の記録（サイクル N まで）」）。
+  - 確定版が書き換えられていなければ、失敗として記録し、確定のコミットはしない。研究の状況のファイルと確定版の書きかけは HEAD に戻す。ターンが失敗したときや時間切れのときも同じ。
+  - Manager がほかに変えたファイルは、記録するだけで戻さない（普段の Manager のターンの `manager_other_changes` と同じ）。ほかの確定版（`RESEARCH_SUMMARY.md` など）は元に戻す。
+  - 続けての失敗には数えない。
+- すぐに止める Stop が来たら、確定のターンにも割り込む。書きかけは成果の確定の前に元に戻し、残っていた予約は取り消す（journal の停止の記録に `conclude_dropped`、停止時のまとめにも出る）。
+- 断る場合: Controller が落ちている（先に resume）、停止を確認できていない（先に finalize）、もう予約がある、確定の途中、停止の処理中、まだ終わったサイクルがない（止まっているとき）、前の版で起動したループ、設定の `conclusions_file` か `status_file` が空。
+- 止まっているセッションの確定のジョブ（内部のコマンド `_conclude`）は、start / resume と同じ起動方法（macOS では launchd。`caffeinate` も張る）で起動し、ロックを取って動く。その間、resume と finalize は断る。状態は止まったまま（`stopped` / `failed`）で、`concluding` に確定の途中であることを残す。
+  ジョブが落ちて記録が残らなかったときは、次の conclude か resume で Manager のターンを確かめ、終わっていれば返答を取り込み（確定版をコミットするか、失敗として記録する）、まだ動いていれば断る。
+  研究ループが確定のターンの途中で落ちたときも、resume で同じように取り込むか、引き継いで待つ。
+- 確定の後も resume できる。次の Manager の指示の「確定版の一覧」の先頭に、この研究の確定版が「必ず読む」として載る。これまでの経過にも「サイクル N までを確定版にまとめました」と出る。
+- `status`（`--json` では `conclude_requested`、`concluding`、`last_conclude`、`conclusions_path`、`conclude_interrupted`）、`digest`、停止時のまとめに、予約、確定の途中、前回の確定（日時、サイクル、場所）が出る。digest は確定（失敗も含む）を新しい進みとして数える。
+
+`stop --summary`（Worker が、ここまでの経過を読み物としてまとめる）とは別のものです。確定版は、研究の状況のファイルから確定したことを移した、引き継ぎと採用のための文書で、Manager が書きます。
 
 ## 4. 停止
 
@@ -190,8 +244,9 @@ examples/orca-worktree の設定は `min_free_gb = 20`、`warn_free_gb = 40` で
 | `stop <名前>` | すぐ。実行中のタスクに停止を指示する（下の手順） |
 | `stop <名前> --after-task` | 今のサイクルが終わってから。実行中のタスクには割り込まない。Manager が次のタスクを決めている途中なら、そのタスクを Worker が終えるまで待つ |
 | `stop <名前> --summary` | 今のサイクルの後に、成果のまとめを書くサイクルを 1 つ足してから |
+| `stop <名前> --conclude` | 今のサイクルの後に、Manager に確定版を書かせてコミットしてから（3.8） |
 
-- 予約（`--after-task`、`--summary`）の後に `stop <名前>` を実行すると、すぐに止める指示に変わる。すぐに止める指示は、後から予約に戻せない。
+- 予約（`--after-task`、`--summary`、`--conclude`）の後に `stop <名前>` を実行すると、すぐに止める指示に変わる。すぐに止める指示は、後から予約に戻せない。
 - `--summary` のまとめのサイクルでは、Manager を通さず、決まった指示（`prompts/summary.md`）を Worker に送る。Worker は新しい実験をせず、
   記録（`research-log/<名前>/`）と研究の状況のファイル、成果物を読み直して、`research-log/<名前>/reports/<日時>-summary.md` にまとめを書く（書いてよいのはこの 1 ファイルだけ）。
   まとめのサイクルは journal に `kind: "summary"` で記録し、失敗しても続けての失敗には数えない。
@@ -290,7 +345,8 @@ Git の安全確認に引っかかったときは、研究ブランチにはコ�
 | `test_scenarios.py` | Mock で CLI とバックグラウンドのループを通しで動かす: 正常停止、Worker の実行中の停止、停止を確認できない場合と finalize、異常停止、ブランチの切り替えと main へのマージの検出、push の失敗、二重起動、Controller が落ちた後の再開（タスクの引き継ぎ、finalize の後の再開）、ブランチだけからの再開、人の操作待ち、上限時間、大きなファイル、キリのいいところで止める Stop（`--after-task`、`--summary`、予約からすぐの Stop への切り替え） |
 | `test_orca_adapter.py` | 偽の orca コマンドで、指示・完了検知・返答・停止・人の操作待ち・エラー、Orca 経由の通しのセッション。利用上限: Orca の自動の続き、research-auto からの続きの指示、待ち時間の上限、上限で待っている間の Stop、落ちた後の引き継ぎと取り込み。Claude の Manager の利用上限: 自動の続き、ターンを終えずに待つ場合、戻る時刻が分からない場合 |
 | `test_codex_log.py` | Codex の記録から、利用上限で止まったか、戻る時刻、続きで終わったか、実行中かを読む |
-| `test_scenarios.py`（StatusFileTest） | 研究の状況のファイル: Manager の更新が別のコミットになり、次の Manager の指示に入る。Worker が書き換えた状況と確定版は元に戻る。Manager がほかに変えたファイルの記録。前の版の記録の移動。マージ済みの名前の start を断る |
+| `test_scenarios.py`（StatusFileTest） | 研究ごとの状況のファイル: Manager の更新が別のコミットになり、次の Manager の指示に入る。Worker が書き換えた状況と確定版（パターンに当たるほかの研究の CONCLUSIONS.md を含む）は元に戻る。確定の外で作られたこの研究の確定版は消える。確定版の一覧（パスと日付だけ）。Manager がほかに変えたファイルの記録。前の版の設定の切り替え。前の版の記録の移動。マージ済みの名前の start を断る |
+| `test_scenarios.py`（ConcludeTest） | 確定: 研究中の予約（サイクルの後に確定して続ける。コミットは 2 つのファイルだけ。次の Manager が必ず読む）、stop --conclude（確定してから止める、その後の resume）、止まっているセッションの確定のジョブ（止まったまま、途中の表示と断り）、確定版を書かなかったときの失敗の記録、断る場合（落ちている、停止を確認できていない、予約がある）とすぐに止める Stop での取り消し。status と digest の表示 |
 | `test_scenarios.py`（DigestTest） | digest: 前回の報告の後の分だけを出す、`--peek` と `--check`、前回報告したサイクルへの評価、注意は 1 回だけ |
 | `test_claude_log.py` | Claude Code の記録から、利用上限で止まったか、戻る時刻（秒とミリ秒、不明）、続きで戻ったか、ほかの API エラーを読む |
 | `test_launchd.py` | plist に渡す環境変数と設定。`RA_TEST_LAUNCHD=1` のときは実際に launchd のジョブで起動し、親が PID 1 であること、強制終了の記録、resume、stop を確かめる |

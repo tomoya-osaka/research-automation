@@ -75,6 +75,10 @@ research-auto status topic-v1
 research-auto stop topic-v1 --wait
 research-auto stop topic-v1 --after-task   # キリのいいところで止める（実行中のタスクに割り込まず、今のサイクルが終わってから）
 research-auto stop topic-v1 --summary      # 今のサイクルの後、Worker に成果のまとめを書かせてから止める
+research-auto stop topic-v1 --conclude     # 今のサイクルの後、Manager に確定版を書かせてコミットしてから止める
+
+# ここまでを確定する（Manager にこの研究の確定版を書かせ、研究ブランチにコミットする）
+research-auto conclude topic-v1   # 研究中なら今のサイクルの後に書かせて研究を続け、止まっていれば止めたまま書かせる
 
 # 再開する
 research-auto resume topic-v1
@@ -131,23 +135,45 @@ AI の利用上限で止まったときも止めず、`status` に「利用上�
 | 研究ブランチ | `research/<名前>`（追従先なし） |
 | Worktree | `<worktree_root>/<リポジトリ名>/<名前>`（既定は .env の `RA_WORKTREE_ROOT`、なければ `~/research-worktrees/`） |
 | 研究の記録（コミットする） | Worktree の `research-log/<名前>/`: `objective.md`、`session.json`、`journal.jsonl`、`reports/*.md` |
-| 研究の状況（コミットする） | Worktree の `RESEARCH_STATUS.md`（`status_file`）。Manager が毎サイクル書き換える |
-| 確定版のまとめ（書き換えない） | Worktree の `RESEARCH_SUMMARY.md`（`frozen_files`）。誰かが書き換えたら、コミットの前に元に戻す |
-| 実行時の状態（コミットしない） | `~/.research-automation/sessions/<名前>/`: `state.json`、`lock`、`stop.request`、`controller.log`、`launchd.plist`、`digest.json`（どこまで報告したか） |
+| 研究の状況（コミットする） | Worktree の `research-log/<名前>/STATUS.md`（`status_file`）。研究ごとに 1 つ。Manager が毎サイクル書き換える |
+| この研究の確定版（コミットする） | Worktree の `research-log/<名前>/CONCLUSIONS.md`（`conclusions_file`）。利用者が確定を頼んだときに Manager が書く |
+| 確定版（書き換えない） | Worktree の `RESEARCH_SUMMARY.md` と `research-log/*/CONCLUSIONS.md`（`frozen_files`）。誰かが書き換えたら、コミットの前に元に戻す |
+| 実行時の状態（コミットしない） | `~/.research-automation/sessions/<名前>/`: `state.json`、`lock`、`stop.request`、`conclude.request`（確定の予約）、`controller.log`、`launchd.plist`、`digest.json`（どこまで報告したか） |
 
 `research-log/<名前>/` は Resume に必要なのでブランチにコミットします。研究ごとにフォルダを分けているので、研究ブランチを main にマージした後に別の研究を始めても、記録は混ざりません。
 前の版（`research-log/` の直下に記録を置いていた版）で始めた研究は、resume のときに `research-log/<名前>/` へ移してコミットします。
 
 ### 研究の状況のファイルと確定版
 
-研究の引き継ぎの中心は、Worktree の一番上の `RESEARCH_STATUS.md` です（設定 `status_file`。空にすると使いません）。
+研究の引き継ぎの中心は、研究ごとの `research-log/<名前>/STATUS.md` です（設定 `status_file`、既定 `research-log/{name}/STATUS.md`。`{name}` はセッション名に置き換えます。空にすると使いません）。
 
 - Manager は毎サイクル、直前の Worker の作業を評価するときに、このファイルを直接書き換えて今の状況に合わせます。Manager が書き換えてよいのはこのファイルだけです。
 - research-auto は、Manager のターンの後にこのファイルだけをコミットします（「サイクル N: 研究の状況を更新」）。次のサイクルの Manager には、このファイルの中身をそのまま渡します。
 - Worker はこのファイルを書き換えません。書き換えていたら、サイクルのコミットの前に Manager の版に戻します。
-- main と研究ブランチの同じ場所にあるので、研究ブランチを main にマージすると、main のファイルもその版になります。移す必要はありません。
+- 研究ごとにファイルが違うので、2 つの研究を並べて回しても、順に main にマージしても、ぶつかりません。
 
-`RESEARCH_SUMMARY.md` は確定版のまとめです（設定 `frozen_files`）。Manager も Worker も書き換えず、書き換えられていたら research-auto がコミットの前に元に戻し、journal と `digest` に「元に戻しました」と残します。確定版を改めるのは利用者だけです。
+確定版は、確定した研究のまとめです（設定 `frozen_files`、既定 `["RESEARCH_SUMMARY.md", "research-log/*/CONCLUSIONS.md"]`。パターンを使えます）。
+Manager も Worker も書き換えず、書き換えられていたら research-auto がコミットの前に元に戻し、journal と `digest` に「元に戻しました」と残します。
+Manager への指示には「確定版の一覧」として、確定版のパスと最後のコミットの日付だけを載せます（中身は長いので載せず、Manager が必要に応じて読みます）。
+新しい結果が確定版と食い違ったら、Manager は研究の状況のファイルの「否定されたこと、条件つきになったこと」に、どの確定版のどの節と食い違うかを書きます。
+
+### ここまでを確定する（conclude）
+
+`research-auto conclude <名前>` で、Manager にこの研究の確定版 `research-log/<名前>/CONCLUSIONS.md`（設定 `conclusions_file`）を書かせます。
+
+- 確定版の節は、1 研究目的（要約）、2 結論、3 主張と根拠、4 確かめられたこと、5 否定されたこと・条件つきになったこと、6 決めたこと、7 残った問い、8 成果物の場所、9 確定の記録 です。1〜7 節の番号は、研究の状況のファイルと同じです。
+- Manager は、記録で確かめられたことだけを確定版に移し、研究の状況のファイルには 1 行とパス（「確定版の 3 節を参照」）と、まだ確定していないことと次の計画だけを残します。
+- research-auto は、確定版と研究の状況のファイルの 2 つだけを研究ブランチにコミットします（「<名前>: 確定（サイクル N まで）」）。main には入れません。確定版が書き換えられなかったときは、失敗として journal に残し、コミットしません。
+- 研究中なら、実行中のタスクには割り込まず、今のサイクルが終わってコミットした後に書かせて、研究を続けます。止まっていれば、確定だけをバックグラウンドで行い、止めたままにします。
+- `stop <名前> --conclude` は、今のサイクルの後に確定してから止めます。予約の後に `stop <名前>` を実行すると、すぐに止め、確定の予約は取り消します。
+- Controller が落ちているとき（先に resume）、停止を確認できていないとき（先に finalize）、確定の予約や確定の途中のときは断ります。
+- 確定の後も resume できます。次の Manager は、この研究の確定版を必ず読んでから次のタスクを決めます。確定版は、普段のサイクルでは誰も書き換えられません（書き換えたり作ったりすると元に戻します）。
+- `status`、`digest`、停止時のまとめに、確定の予約、確定の途中、前回の確定（日時、サイクル、場所）が出ます。
+- `stop --summary` とは別のものです。`--summary` は Worker がここまでの経過を読み物としてまとめ、`conclude` は Manager が研究の状況から確定したことを確定版に移します。研究ブランチを main にマージする前に、conclude しておくと、次の研究がこの研究の結論を確定版として読めます。
+
+前の版（研究の状況のファイルが一番上の `RESEARCH_STATUS.md` だった版）で始めた研究を resume すると、研究ごとの `research-log/<名前>/STATUS.md` に切り替えます（設定で `status_file` を変えていたときは、そのまま使います）。
+新しいファイルはまだないので、最初のサイクルで Manager が研究目的、これまでの経過、journal、成果物から作り直します。一番上の `RESEARCH_STATUS.md` は消さずに残し、Manager には材料として読んでよいと伝えます。
+前の版で起動して今も動いているループには、確定を予約できません。一度止めて resume してから使ってください。
 
 ## 設定
 

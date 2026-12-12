@@ -30,8 +30,13 @@ def build_report(
     generated_at: str,
     summary_path: str | None = None,
     status_path: str | None = None,
+    conclusions_path: str | None = None,
+    conclude_dropped: bool = False,
 ) -> str:
     run_cycles = [e for e in entries if e.get("type") == "cycle" and int(e.get("cycle", 0)) > state.run_start_cycle]
+    # このランの確定（最後の開始か再開より後の記録）
+    starts = [i for i, e in enumerate(entries) if e.get("event") in ("start", "resume")]
+    run_concludes = [e for e in entries[(starts[-1] if starts else 0):] if e.get("type") == "conclude"]
     evaluations = {
         int(e["cycle"]) - 1: e["evaluation_of_previous"]
         for e in entries
@@ -54,6 +59,12 @@ def build_report(
         lines.append(f"- 成果のまとめ（止める前に Worker が書いたもの）: `{summary_path}`")
     if status_path:
         lines.append(f"- 研究の状況（Manager が毎サイクル更新しているもの）: `{status_path}`")
+    if conclusions_path:
+        last = state.last_conclude or {}
+        when = f"（前回の確定: {str(last.get('at'))[:16].replace('T', ' ')}、サイクル {last.get('cycle')} まで）" if last.get("ok") else ""
+        lines.append(f"- この研究の確定版（利用者に頼まれて Manager が書いたもの）: `{conclusions_path}`{when}")
+    if conclude_dropped:
+        lines.append("- 確定の予約がありましたが、すぐに止めたので確定していません（`research-auto conclude` で、止まったまま確定できます）")
     lines += ["", "このブランチは push も main へのマージもしていません。採用するかどうかは利用者が判断してください。", ""]
 
     if unsafe_problems:
@@ -87,6 +98,20 @@ def build_report(
             lines += ["**Worker の報告**", ""] + _quote(clip(c["report"], 2000)) + [""]
         if n in evaluations:
             lines += ["**評価（次のサイクルの Manager による）**", ""] + _quote(clip(evaluations[n], 1000)) + [""]
+
+    if run_concludes:
+        lines += ["## このランの確定", ""]
+        for c in run_concludes:
+            when = str(c.get("ended_at") or c.get("time") or "")[:16].replace("T", " ")
+            if c.get("ok"):
+                lines.append(f"- {when}: サイクル {c.get('cycle')} までを確定しました（`{c.get('conclusions_path')}`、コミット `{str(c.get('commit'))[:10]}`）")
+            else:
+                lines.append(f"- {when}: サイクル {c.get('cycle')} までの確定に失敗しました（{clip(c.get('detail'), 300)}）")
+            if c.get("restored_files"):
+                lines.append(f"  - 書き換えてはいけないファイルを元に戻しました: {', '.join(c['restored_files'])}")
+            if c.get("manager_other_changes"):
+                lines.append(f"  - Manager が確定版と研究の状況のファイル以外を変えました: {clip(', '.join(c['manager_other_changes']), 300)}")
+        lines.append("")
 
     lines += ["## 中断したタスク", ""]
     if interrupted:
