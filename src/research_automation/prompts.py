@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .util import clip
+from .util import clip, clip_tail
 
 PROMPT_DIR = Path(__file__).parent / "prompts"
 HEADER_RE = re.compile(r"<!-- research-auto (?P<attrs>[^>]*?) -->")
@@ -170,11 +170,37 @@ def parse_decision(reply: str) -> Decision:
     )
 
 
+# --- Manager に渡す Worker の報告 ---------------------------------------------------
+
+# Worker の最後のメッセージがこれより短ければ（「上のとおりです」など）、返答の全体を Manager に渡す
+FINAL_REPORT_MIN_CHARS = 300
+
+
+def report_for_manager(reply: str, final: str) -> str:
+    """Manager に渡す Worker の報告。
+
+    返答には、作業中に送った途中経過も入っている。報告の本体は最後のメッセージなので、それだけを渡す。
+    最後のメッセージが分からないときと、短すぎるときは、返答の全体を渡す。journal には返答の全体を残す。
+    """
+    final = (final or "").strip()
+    return final if len(final) >= FINAL_REPORT_MIN_CHARS else reply
+
+
 # --- 経過のまとめ（Manager に渡す） ------------------------------------------------
 
 
-def format_history(entries: list[dict[str, Any]], limit: int, journal: str = "research-log/journal.jsonl") -> str:
-    """journal の記録を、Manager が読む短い経過にする。"""
+def format_history(
+    entries: list[dict[str, Any]],
+    limit: int,
+    journal: str = "research-log/journal.jsonl",
+    latest_report_shown: bool = False,
+) -> str:
+    """journal の記録を、Manager が読む短い経過にする。
+
+    Worker の報告は、次のサイクルの Manager の評価がその要点なので、評価のあるサイクルには載せない。
+    評価のないサイクルにだけ、報告の終わり（結果を書くところ）を載せる。
+    latest_report_shown なら、最後のタスクの報告は指示の別の節に全文があるので、それも載せない。
+    """
     cycles = [e for e in entries if e.get("type") == "cycle"]
     if not cycles and not any(e.get("event") == "stop" for e in entries):
         return "（まだありません。最初のサイクルです）"
@@ -182,6 +208,9 @@ def format_history(entries: list[dict[str, Any]], limit: int, journal: str = "re
     for c in cycles:
         if c.get("evaluation_of_previous"):
             evaluations[int(c["cycle"]) - 1] = c["evaluation_of_previous"]
+    # 直前の Worker の報告（state.last_report）になっているタスク: 研究のタスク（まとめを除く）のうち最後
+    tasks = [int(c["cycle"]) for c in cycles if c.get("task") and c.get("kind") != "summary"]
+    latest = tasks[-1] if tasks and latest_report_shown else None
     shown = [e for e in entries if e.get("type") in ("cycle", "conclude") or e.get("event") in ("stop", "recovered")]
     lines: list[str] = []
     if len(shown) > limit:
@@ -196,8 +225,8 @@ def format_history(entries: list[dict[str, Any]], limit: int, journal: str = "re
                 line += f"。評価: {clip(evaluations[n], 300)}"
             if e.get("request_to_user"):
                 line += f"。利用者への相談: {clip(e['request_to_user'], 200)}"
-            if e.get("report"):
-                line += f"。報告: {clip(e['report'], 300)}"
+            if e.get("report") and n not in evaluations and n != latest:
+                line += f"。報告（終わりの部分）: {clip_tail(e['report'], 300)}"
             lines.append(line)
         elif e.get("event") == "stop":
             kind = "正常停止" if e.get("kind") == "user" else "異常停止"
@@ -212,7 +241,7 @@ def format_history(entries: list[dict[str, Any]], limit: int, journal: str = "re
             else:
                 lines.append(f"- サイクル {e.get('cycle')} までの確定に失敗しました（{clip(e.get('detail'), 120)}）")
         elif e.get("event") == "recovered":
-            lines.append(f"- Controller が落ちていた間に終わったタスクを取り込みました: {clip(e.get('report'), 300)}")
+            lines.append(f"- Controller が落ちていた間に終わったタスクを取り込みました: {clip_tail(e.get('report'), 300)}")
     return "\n".join(lines)
 
 

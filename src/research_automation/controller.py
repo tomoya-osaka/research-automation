@@ -55,6 +55,7 @@ from .config import LEGACY_STATUS_FILE, LOG_DIR, Settings
 from .gitops import (
     GitError,
     SafetyInputs,
+    change_summary,
     changed_files,
     changed_from_head,
     commit_files,
@@ -68,11 +69,20 @@ from .gitops import (
     remove_new_file,
     restore_from_head,
     safety_problems,
-    show_stat,
     stage_all,
     status_lines,
 )
-from .prompts import RESULT_JA, Decision, DecisionError, format_directions, format_history, header, parse_decision, render
+from .prompts import (
+    RESULT_JA,
+    Decision,
+    DecisionError,
+    format_directions,
+    format_history,
+    header,
+    parse_decision,
+    render,
+    report_for_manager,
+)
 from .report import build_report
 from .research_log import ResearchLog
 from .state import (
@@ -145,6 +155,8 @@ class Controller:
         self._signalled = False
         # Git の安全確認に引っかかってコミットできなかった記録（まとめにだけ載せる）
         self._uncommitted: list[dict[str, Any]] = []
+        # 直前に待った Worker のターンが終わったときの、最後のメッセージ（Manager に渡す報告に使う）
+        self._final_reply = ""
 
     # --- 小さな処理 --------------------------------------------------------------
 
@@ -196,6 +208,14 @@ class Controller:
             return agent.read_reply(turn_id)
         except AgentError as e:
             return f"（返答を読めませんでした: {e}）"
+
+    def _safe_final(self, agent: Agent, turn_id: str) -> str:
+        """ターンの最後のメッセージ。読めなければ空（Manager には返答の全体を渡す）。"""
+        try:
+            return agent.read_final(turn_id)
+        except AgentError as e:
+            self.log.warning("最後のメッセージを読めませんでした（返答の全体を使います）: %s", e)
+            return ""
 
     def _clear_task(self) -> None:
         self.state.current_task = None
@@ -282,6 +302,10 @@ class Controller:
             ]
         return "\n".join(lines) + "\n"
 
+    def _status_target_chars(self) -> int:
+        """研究の状況のファイルの長さの目安（字）。指示に入れる上限（status_max_chars）の 3 分の 2 を、千字の単位で切り捨てる。"""
+        return max(1000, self.s.status_max_chars * 2 // 3 // 1000 * 1000)
+
     def _status_section(self) -> str:
         """Manager への指示に入れる「確定版の一覧」と「研究の状況のファイル」の節。"""
         confirmed = self._confirmed_section()
@@ -305,7 +329,7 @@ class Controller:
             "",
             f"- 直前の Worker の作業を評価したら、JSON を書く前に、Worktree の `{f}` を直接書き換えて、今の研究の状況に合わせてください。"
             "書き換えてよいのは、このファイルだけです。コミットは research-auto が行います。",
-            "- 次の節を、この順に置いてください。中身は詳しく書いてかまいません。",
+            "- 次の節を、この順に置いてください。中身は要点と根拠のパスに絞ってください。",
             "  1. 研究の目的（要約）",
             "  2. 今の到達点（いちばん大事なことを 3〜7 点）",
             "  3. 今の主張と根拠（主張ごとに、数値、条件、根拠のファイルのパス）",
@@ -314,10 +338,11 @@ class Controller:
             "  6. 決めたこと（利用者の方針、事前登録、論文の方針）",
             "  7. 未解決の問いとリスク",
             "  8. 次の計画",
-            "  9. 成果物の場所（パスと中身）",
+            "  9. 成果物の場所（主なものと実験のフォルダ。ファイルの一覧は書かない）",
             "  10. 更新の記録（日付、サイクル、変わったこと。新しいものを上に）",
             f"- 冒頭に、最終更新の日時と「Manager（{self.state.name}、サイクル N）」を書いてください。",
             "- 数値は、根拠のファイルに書かれているとおりに書き、パスを添えてください。推測で補ったり、丸め方を変えたりしないでください。",
+            "- 同じ数値を、いくつもの節に書かないでください。主張の数値は 3 節に書き、ほかの節からは 3 節を指してください。",
             "- 項目を消してよいのは、新しい結果で置き換えたことが確かめられたときだけです。否定された主張は消さずに、「否定されたこと、条件つきになったこと」に移してください。",
         ]
         if c:
@@ -328,7 +353,10 @@ class Controller:
                 "（research-auto が元に戻します）。",
             ]
         lines += [
-            "- 長くなりすぎたら（目安は 3 万字）、細かい経過は journal や実験の README に任せ、要点とパスに絞ってください。",
+            f"- 長さは {self._status_target_chars():,} 字までを目安にしてください。細かい経過、照合や検算の細部（ハッシュ、時刻、照合の差など）、"
+            "事前登録の一覧、ファイルの一覧は書かずに、実験の README や journal のパスを書いてください。"
+            "根拠のファイルにまだ書かれていない細部は、Worker への指示で README に書かせてください。",
+            "- 今の中身がこの目安より長ければ、このサイクルで整理してください。細部を根拠のパスに置き換えるのは、項目を消すことには当たりません。",
             f"- このファイルがないか、この研究ブランチでの進みが入っていなければ、研究目的、これまでの経過、journal（`{self.rlog.rel}/journal.jsonl`）、成果物から書き足してください。",
         ]
         if f != LEGACY_STATUS_FILE and (self.wt / LEGACY_STATUS_FILE).is_file():
@@ -539,10 +567,12 @@ class Controller:
             entry.update(result=result, report=clip_tail(report, 20000))
         entry["ended_at"] = now_iso()
         title = decision.title if decision else "Manager の判断に失敗"
-        self._commit_cycle(entry, title, report, has_task=decision is not None)
+        self._commit_cycle(entry, title, report, has_task=decision is not None, final=self._final_reply if decision else "")
 
-    def _commit_cycle(self, entry: dict[str, Any], title: str, report: str, has_task: bool, count_failure: bool = True) -> None:
-        """サイクルの記録と変更をコミットし、状態を進める。"""
+    def _commit_cycle(
+        self, entry: dict[str, Any], title: str, report: str, has_task: bool, count_failure: bool = True, final: str = ""
+    ) -> None:
+        """サイクルの記録と変更をコミットし、状態を進める。final は Worker の最後のメッセージ（タスクが終わったときだけ使う）。"""
         st = self.state
         cycle = int(entry["cycle"])
         problems = self._safety()
@@ -567,8 +597,8 @@ class Controller:
         if count_failure:
             st.consecutive_failures = 0 if ok else st.consecutive_failures + 1
         if has_task:
-            st.last_report = clip_tail(report, 8000) or "（報告なし）"
-            st.last_diff = show_stat(self.wt, sha) if sha else "（変更なし）"
+            st.last_report = clip_tail(report_for_manager(report, final if ok else ""), 8000) or "（報告なし）"
+            st.last_diff = change_summary(self.wt, sha) if sha else "（変更なし）"
         self.save()
         self.log.info("サイクル %d が終わりました: %s（コミット %s）", cycle, RESULT_JA.get(entry["result"]), (sha or "なし")[:10])
         if st.consecutive_failures >= self.s.max_consecutive_failures:
@@ -822,7 +852,7 @@ class Controller:
         if task.get("request_to_user"):
             entry["request_to_user"] = task["request_to_user"]
         entry.update(result=result, report=clip_tail(reply, 20000), ended_at=now_iso(), adopted=True)
-        self._commit_cycle(entry, str(task.get("title") or ""), reply, has_task=True)
+        self._commit_cycle(entry, str(task.get("title") or ""), reply, has_task=True, final=self._final_reply)
 
     def _take_directions(self) -> set[int]:
         """利用者の新しい方針の指示を journal に記録し、その番号を返す（コミットはサイクルの終わりにまとめて）。"""
@@ -848,7 +878,7 @@ class Controller:
             objective=self.rlog.objective().strip() or "（なし）",
             worktree=self.wt,
             branch=st.branch,
-            history=format_history(entries, self.s.history_cycles, f"{self.rlog.rel}/journal.jsonl"),
+            history=format_history(entries, self.s.history_cycles, f"{self.rlog.rel}/journal.jsonl", latest_report_shown=True),
             directions=format_directions(entries, new_directions),
             edit_rule=self._edit_rule(),
             log_dir=self.rlog.rel,
@@ -907,6 +937,7 @@ class Controller:
         st = self.state
         task = st.current_task
         assert task is not None
+        self._final_reply = ""
         running = 0.0
         errors = 0
         limited_since: float | None = None
@@ -984,6 +1015,8 @@ class Controller:
                 self.save()
             if ts.status == TurnStatus.DONE:
                 reply = self._safe_reply(agent, turn_id)
+                if role == "worker":
+                    self._final_reply = self._safe_final(agent, turn_id)
                 self._clear_task()
                 return "done", reply
             if ts.status == TurnStatus.FAILED:
@@ -1250,8 +1283,9 @@ class Controller:
             stage_all(self.wt, self._max_bytes())
             sha = commit_staged(self.wt, f"[research-auto] {st.name} サイクル {cycle}: {clip(task['title'], 40)}（Controller の停止中に終わった作業）")
             st.cycle = max(st.cycle, cycle)
-            st.last_report = clip_tail(reply, 8000) or "（報告なし）"
-            st.last_diff = show_stat(self.wt, sha) if sha else "（変更なし）"
+            final = self._safe_final(agent, task["turn_id"]) if result == "done" else ""
+            st.last_report = clip_tail(report_for_manager(reply, final), 8000) or "（報告なし）"
+            st.last_diff = change_summary(self.wt, sha) if sha else "（変更なし）"
             self.log.info("Controller が落ちていた間に終わったサイクル %d を取り込みました（%s）", cycle, RESULT_JA.get(result))
         st.current_task = None
         self.save()

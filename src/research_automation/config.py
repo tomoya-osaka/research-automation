@@ -88,8 +88,9 @@ class Settings:
     # Manager が毎サイクル書き換え、research-auto がコミットする。Worker は書き換えない。空なら使わない。
     # research-log/ の中に置くときは、研究ごとのフォルダ research-log/{name}/ の中にする
     status_file: str = DEFAULT_STATUS_FILE
-    # Manager への指示に入れる、研究の状況のファイルの長さの上限（字）。超えた分は Manager がファイルを読む
-    status_max_chars: int = 40000
+    # Manager への指示に入れる、研究の状況のファイルの長さの上限（字）。超えた分は Manager がファイルを読む。
+    # Manager には、この 3 分の 2 をファイルの長さの目安として伝える
+    status_max_chars: int = 15000
     # この研究の確定版のファイル（status_file と同じ書き方）。利用者が確定を頼んだとき（research-auto conclude、
     # stop --conclude）にだけ Manager が書き、research-auto がこのファイルと研究の状況のファイルだけをコミットする。
     # 普段のサイクルで書き換えられていたら、コミットの前に元に戻す（HEAD になければ消す）。空なら確定を使わない

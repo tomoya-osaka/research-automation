@@ -12,7 +12,16 @@ import helpers  # noqa: F401  （src を import できるようにする）
 
 from research_automation.config import Settings, upgrade_stored
 from research_automation.lock import LockHeld, SessionLock, lock_is_held
-from research_automation.prompts import DecisionError, format_directions, format_history, header, parse_decision, parse_header, render
+from research_automation.prompts import (
+    DecisionError,
+    format_directions,
+    format_history,
+    header,
+    parse_decision,
+    parse_header,
+    render,
+    report_for_manager,
+)
 from research_automation.state import SessionState, SessionStore, validate_name
 from research_automation.util import UserError
 
@@ -200,6 +209,36 @@ class PromptTest(unittest.TestCase):
         self.assertIn("サイクル 1「A」: 完了。評価: A は良い", text)
         self.assertIn("サイクル 2「B」: 失敗", text)
         self.assertIn("中断したタスク: サイクル 3「C」", text)
+
+    def test_history_shows_reports_only_where_no_evaluation_covers_them(self):
+        long_report = "途中経過です。" * 60 + "結果: 再現率 0.8"
+        entries = [
+            {"type": "cycle", "cycle": 1, "task": {"title": "A"}, "result": "done", "report": "A の報告"},
+            {"type": "cycle", "cycle": 2, "task": {"title": "B"}, "result": "done", "report": long_report, "evaluation_of_previous": "A は良い"},
+            # Manager の判断に失敗したので、B の評価はない
+            {"type": "cycle", "cycle": 3, "task": None, "result": "manager_failed"},
+            {"type": "cycle", "cycle": 4, "task": {"title": "D"}, "result": "done", "report": "D の報告"},
+            {"type": "cycle", "cycle": 5, "kind": "summary", "task": {"title": "まとめ"}, "result": "done", "report": "まとめの報告"},
+        ]
+        text = format_history(entries, 10, latest_report_shown=True)
+        # 評価のあるサイクルには報告を載せない
+        self.assertIn("サイクル 1「A」: 完了。評価: A は良い\n", text)
+        self.assertNotIn("A の報告", text)
+        # 評価のないサイクルには、報告の終わり（結果を書くところ）を載せる
+        self.assertIn("サイクル 2「B」: 完了。報告（終わりの部分）: （前半の", text)
+        self.assertIn("結果: 再現率 0.8", text)
+        # 最後のタスクの報告は、指示の別の節に全文があるので載せない（まとめのタスクは数えない）
+        self.assertNotIn("D の報告", text)
+        self.assertIn("まとめの報告", text)
+        # 別の節に報告がない指示（まとめ、確定）では載せる
+        self.assertIn("D の報告", format_history(entries, 10))
+
+    def test_manager_gets_only_the_final_message_of_the_worker(self):
+        final = "結果のまとめです。" * 40
+        self.assertEqual(report_for_manager("作業を始めます\n\n" + final, final), final)
+        # 最後のメッセージが短いとき（「上のとおりです」など）と、分からないときは、返答の全体
+        self.assertEqual(report_for_manager("結果は…\n\n上のとおりです", "上のとおりです"), "結果は…\n\n上のとおりです")
+        self.assertEqual(report_for_manager("返答の全体", ""), "返答の全体")
 
 
     def test_directions_mark_only_new_ones(self):

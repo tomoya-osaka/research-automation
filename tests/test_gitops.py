@@ -232,3 +232,55 @@ class GlobGuardGitTest(GitTestCase):
         sha = commit_paths(self.repo, "確定", ["log/C.md", "S.md"])
         self.assertEqual(sorted(commit_files(self.repo, sha)), ["S.md", "log/C.md"])
         self.assertRegex(last_commit_date(self.repo, "log/C.md") or "", r"^\d{4}-\d{2}-\d{2}$")
+
+
+class ChangeSummaryTest(GitTestCase):
+    """Manager に渡す、変わったファイルの概要。"""
+
+    def commit_all(self) -> str:
+        self.git(self.repo, "add", ".")
+        self.git(self.repo, "commit", "--quiet", "-m", "c")
+        return self.git(self.repo, "rev-parse", "HEAD").stdout.strip()
+
+    def test_few_files_keep_the_stat(self):
+        from research_automation.gitops import change_summary, show_stat
+
+        (self.repo / "a.py").write_text("x = 1\n")
+        (self.repo / "b.md").write_text("# b\n")
+        sha = self.commit_all()
+        self.assertEqual(change_summary(self.repo, sha), show_stat(self.repo, sha))
+
+    def test_many_files_are_grouped_by_folder_and_type(self):
+        from research_automation.gitops import change_summary
+
+        exp = self.repo / "exp"
+        (exp / "perquery").mkdir(parents=True)
+        for i in range(30):
+            (exp / "perquery" / f"q{i}.npz").write_bytes(b"\0\1\2" * 10)
+        for name in ("a", "b", "c", "d"):
+            (exp / f"{name}.csv").write_text("x\n1\n2\n")
+        (exp / "README.md").write_text("# exp\n")
+        (self.repo / "run.py").write_text("print(1)\n")
+        sha = self.commit_all()
+        lines = change_summary(self.repo, sha).splitlines()
+        # 並びは git のとおり（大文字が先）
+        self.assertEqual(lines[:4], [
+            "exp/README.md | +1",
+            "exp/*.csv（4 ファイル: a.csv, b.csv, c.csv, d.csv） | +12",
+            "exp/perquery/*.npz（30 ファイル） | バイナリ 30 件",
+            "run.py | +1",
+        ])
+        self.assertIn("36 files changed", lines[4])
+        self.assertEqual(lines[5], f"（ファイルごとの一覧は `git show --stat {sha[:10]}`）")
+
+    def test_still_too_many_lines_are_cut(self):
+        from research_automation.gitops import change_summary
+
+        for i in range(25):
+            d = self.repo / f"d{i}"
+            d.mkdir()
+            (d / "x.txt").write_text("x\n")
+        sha = self.commit_all()
+        lines = change_summary(self.repo, sha, max_lines=10).splitlines()
+        self.assertEqual(len(lines), 13)
+        self.assertEqual(lines[10], "…（ほか 15 行）")

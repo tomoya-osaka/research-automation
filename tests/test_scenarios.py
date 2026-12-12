@@ -605,6 +605,8 @@ class StatusFileTest(ScenarioTestCase):
         self.assertNotIn("別の研究の結論です", manager_prompt)  # 中身は載せない
         self.assertNotIn("必ず読んでください", manager_prompt)  # この研究の確定版はまだない
         self.assertIn("1 行とパスだけを残してください", manager_prompt)
+        # 長さの目安は、指示に入れる上限（既定 15,000 字）の 3 分の 2
+        self.assertIn("長さは 10,000 字までを目安にしてください", manager_prompt)
         self.assertIn(f"`research-log/{name}/journal.jsonl`", manager_prompt)
         worker_prompt = (self.mock_turn_dirs(name)[0] / "prompt.md").read_text()
         self.assertIn(f"研究の状況のファイル（`{status_rel}`）は Manager が書くファイルです", worker_prompt)

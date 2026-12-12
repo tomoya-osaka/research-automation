@@ -10,7 +10,7 @@ from __future__ import annotations
 import subprocess
 import time
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # push 先をこの URL に書き換える。git はこの形式を扱えないので push が必ず失敗する
 PUSH_BLOCK_URL = "push-disabled-by-research-automation://blocked"
@@ -102,6 +102,62 @@ def diff_stat(repo: Path, base: str, tip: str = "HEAD") -> str:
 
 def show_stat(repo: Path, commit: str) -> str:
     return git(repo, "show", "--stat", "--format=", commit)
+
+
+# 変更の概要（Manager に渡す）の行数の上限。超えたら、同じフォルダの同じ種類のファイルを 1 行にまとめる
+CHANGE_SUMMARY_LINES = 20
+# 1 行にまとめるファイルの数の下限と、まとめた行にファイル名を並べる数の上限
+_GROUP_MIN = 3
+_GROUP_NAMES = 5
+
+
+def change_summary(repo: Path, commit: str, max_lines: int = CHANGE_SUMMARY_LINES) -> str:
+    """コミットで変わったファイルの概要（Manager に渡す）。
+
+    max_lines 行までなら git show --stat のまま。多ければ、同じフォルダの同じ拡張子のファイル（3 つ以上）を
+    1 行にまとめ、それでも多ければ max_lines 行で切る。
+    """
+    stat = show_stat(repo, commit)
+    lines = stat.splitlines()
+    # 最後の行は「N files changed, ...」
+    if len(lines) <= max_lines + 1:
+        return stat
+    raw = git(repo, "show", "--numstat", "--no-renames", "-z", "--format=", commit, strip=False)
+    groups: dict[tuple[str, str], list[tuple[str, int | None, int | None]]] = {}
+    for rec in raw.split("\0"):
+        parts = rec.lstrip("\n").split("\t", 2)
+        if len(parts) != 3:
+            continue
+        added, deleted, path = parts
+        p = PurePosixPath(path)
+        item = (path, None if added == "-" else int(added), None if deleted == "-" else int(deleted))
+        groups.setdefault((str(p.parent), p.suffix.lower()), []).append(item)
+    out: list[str] = []
+    for (parent, ext), items in groups.items():
+        if len(items) < _GROUP_MIN:
+            out += [f"{path} | {_line_counts([(path, a, d)])}" for path, a, d in items]
+            continue
+        prefix = "" if parent == "." else parent + "/"
+        names = f": {', '.join(PurePosixPath(x[0]).name for x in items)}" if len(items) <= _GROUP_NAMES else ""
+        out.append(f"{prefix}*{ext}（{len(items)} ファイル{names}） | {_line_counts(items)}")
+    if len(out) > max_lines:
+        out = out[:max_lines] + [f"…（ほか {len(out) - max_lines} 行）"]
+    out.append(lines[-1].strip())
+    out.append(f"（ファイルごとの一覧は `git show --stat {commit[:10]}`）")
+    return "\n".join(out)
+
+
+def _line_counts(items: list[tuple[str, int | None, int | None]]) -> str:
+    """足した行と消した行の数（「+604 -2」）。バイナリのファイルは数えずに件数を添える。"""
+    text = [(a or 0, d or 0) for _, a, d in items if a is not None and d is not None]
+    binary = len(items) - len(text)
+    parts = []
+    if text:
+        added, deleted = sum(a for a, _ in text), sum(d for _, d in text)
+        parts.append(" ".join(x for x in (f"+{added}" if added else "", f"-{deleted}" if deleted else "") if x) or "+0")
+    if binary:
+        parts.append("バイナリ" if binary == len(items) == 1 else f"バイナリ {binary} 件")
+    return "、".join(parts)
 
 
 # --- Worktree ---------------------------------------------------------------

@@ -84,6 +84,8 @@ class OrcaAdapterTest(FakeOrcaMixin, ScenarioTestCase):
         self.state_path.write_text(json.dumps(s))
         self.assertEqual(self.agent.read_reply("orca_session_id:sess-w|r|t-task"), "sleep 600 を実行します\n\n【停止指示への返答】\nCtrl+C で止めました")
         self.assertEqual(self.agent.read_reply("orca_session_id:sess-w|r|t-next"), "次の作業")
+        # 最後のメッセージには、停止指示への返答を含めない
+        self.assertEqual(self.agent.read_final("orca_session_id:sess-w|r|t-task"), "sleep 600 を実行します")
 
     def test_blocked_means_needs_human(self):
         turn = self.agent.start_turn(self.prompt())
@@ -310,6 +312,7 @@ class OrcaUsageLimitAdapterTest(FakeOrcaMixin, ScenarioTestCase):
         ]
         self.state_path.write_text(json.dumps(s))
         self.assertEqual(self.agent.read_reply("orca_session_id:sess-w|r|t-task"), "途中\n\n続き\n\n報告")
+        self.assertEqual(self.agent.read_final("orca_session_id:sess-w|r|t-task"), "報告")
         # 自分の指示が取得した範囲より前にあるときは、範囲のすべてを使う（自動再開のメッセージで切らない）
         self.assertEqual(self.agent.read_reply("orca_session_id:sess-w|r|t-gone"), "途中\n\n続き\n\n報告")
 

@@ -64,6 +64,10 @@ class Agent(ABC):
     def read_reply(self, turn_id: str) -> str:
         """終わったターンの返答を返す。"""
 
+    def read_final(self, turn_id: str) -> str:
+        """終わったターンの、最後のメッセージを返す。メッセージに分けられない実装では、返答の全体。"""
+        return self.read_reply(turn_id)
+
     @abstractmethod
     def interrupt(self, turn_id: str, message: str) -> None:
         """実行中のターンに停止の指示を送る。止まったかどうかは wait_turn で確かめる。"""

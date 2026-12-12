@@ -314,6 +314,19 @@ class OrcaChatAgent(Agent):
         return False
 
     def read_reply(self, turn_id: str) -> str:
+        texts, stop_texts = self._turn_texts(turn_id)
+        reply = "\n\n".join(texts)
+        # 停止指示で止めたタスクなら、停止指示への返答（何をどこまでやって止めたか）も付ける
+        if stop_texts:
+            reply = (reply + "\n\n" if reply else "") + "【停止指示への返答】\n" + "\n\n".join(stop_texts)
+        return reply
+
+    def read_final(self, turn_id: str) -> str:
+        texts, _ = self._turn_texts(turn_id)
+        return texts[-1] if texts else ""
+
+    def _turn_texts(self, turn_id: str) -> tuple[list[str], list[str]]:
+        """ターンの返答（メッセージごと）と、停止指示への返答（停止指示で止めたときだけ）。"""
         sid, _, marker = self._split(turn_id)
         entries, _ = self._messages(sid)
         start = self._start_index(entries, marker)
@@ -326,13 +339,10 @@ class OrcaChatAgent(Agent):
                     start = i
             self.log.info("返答の始まりが取得した範囲より前にあるので、範囲の中の返答を使います（%s）", self.describe())
         texts, end = self._assistant_texts(entries, start + 1)
-        reply = "\n\n".join(texts)
-        # 停止指示で止めたタスクなら、停止指示への返答（何をどこまでやって止めたか）も付ける
+        stop_texts: list[str] = []
         if end < len(entries) and parse_header(entries[end].get("text") or "").get("kind") == "stop":
             stop_texts, _ = self._assistant_texts(entries, end + 1)
-            if stop_texts:
-                reply = (reply + "\n\n" if reply else "") + "【停止指示への返答】\n" + "\n\n".join(stop_texts)
-        return reply
+        return texts, stop_texts
 
     @classmethod
     def _assistant_texts(cls, entries: list[dict[str, Any]], begin: int) -> tuple[list[str], int]:
