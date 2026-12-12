@@ -207,3 +207,7 @@ Orca との接続は、偽の `orca` コマンド（`tests/fake_orca.py`）で�
 - Manager の返答は、最後に ```json のコードブロックで `next_task`（と任意の `request_to_user`）を返す形にしてあります（[prompts/manager.md](src/research_automation/prompts/manager.md)）。
 - 窓口の Bot（Research Bot）の指示、権限の設定、作り方は [bots/research-bot/](bots/research-bot/) にあります。
 - 窓口の Bot（Research Bot）から操作するときは、`research-auto` のコマンドだけを使わせ、`finalize --confirmed` は打たせないでください（止まったことを人が確かめるためのものです）。`stop --wait` は数分かかることがあるので、`stop` の後に `status` で確かめる使い方にしてください。
+
+## ライセンス
+
+MIT（[LICENSE](LICENSE)）
